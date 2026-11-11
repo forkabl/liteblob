@@ -129,7 +129,9 @@ consoleRoutes.use("*", async (c, next) => {
       "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
     );
     c.header("Cache-Control", "no-store");
-    c.header("Referrer-Policy", "no-referrer");
+    // "same-origin" still sends no referrer to other sites. "no-referrer" would
+    // make browsers send Origin: null on the console's own form posts.
+    c.header("Referrer-Policy", "same-origin");
   };
   secure();
   const host = hostOf(c.req.url);
@@ -150,11 +152,13 @@ consoleRoutes.use("*", async (c, next) => {
     );
   }
   if (c.req.method !== "GET" && c.req.method !== "HEAD") {
-    const origin = c.req.header("Origin");
+    // Browsers set Sec-Fetch-Site themselves and pages cannot forge it, so it
+    // decides when present. Otherwise Origin must name this Worker exactly.
+    const site = c.req.header("Sec-Fetch-Site");
     const valid =
-      origin === undefined
-        ? c.req.header("Sec-Fetch-Site") === "same-origin"
-        : origin === new URL(c.req.url).origin;
+      site !== undefined
+        ? site === "same-origin"
+        : c.req.header("Origin") === new URL(c.req.url).origin;
     if (!valid) {
       return c.html(
         errorPage(

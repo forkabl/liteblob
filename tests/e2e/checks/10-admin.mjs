@@ -27,7 +27,7 @@ async function expectConsoleError(response, status, message) {
   assert.equal(response.status, status);
   assert.match(response.headers.get("content-type") ?? "", /text\/html/);
   assert.equal(response.headers.get("cache-control"), "no-store");
-  assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+  assert.equal(response.headers.get("referrer-policy"), "same-origin");
   assert.match(
     response.headers.get("content-security-policy") ?? "",
     /frame-ancestors 'none'/,
@@ -373,7 +373,7 @@ export const checks = [
           'Basic realm="Liteblob admin", charset="UTF-8"',
         );
         assert.equal(response.headers.get("cache-control"), "no-store");
-        assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+        assert.equal(response.headers.get("referrer-policy"), "same-origin");
         assert.equal(
           response.headers.get("content-security-policy"),
           "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
@@ -408,12 +408,27 @@ export const checks = [
           403,
         );
       }
+      for (const site of ["cross-site", "same-site", "none"]) {
+        assert.equal(
+          (
+            await consoleRequest(ctx, `/admin/blobs/${blob}/connections`, {
+              method: "POST",
+              headers: { "Sec-Fetch-Site": site },
+              form: { label: "blocked" },
+            })
+          ).status,
+          403,
+          `Sec-Fetch-Site ${site} is rejected even with a matching Origin`,
+        );
+      }
+      // Real browsers can send Origin: null on same-origin form posts; fetch
+      // metadata is authoritative when present.
       const response = await consoleRequest(
         ctx,
         `/admin/blobs/${blob}/connections`,
         {
           method: "POST",
-          origin: null,
+          origin: "null",
           headers: { "Sec-Fetch-Site": "same-origin" },
           form: { label: unique("metadata") },
         },
