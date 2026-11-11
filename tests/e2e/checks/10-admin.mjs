@@ -239,7 +239,7 @@ checks.push(
 
       assert.equal(response.status, 200);
       const html = await response.text();
-      assert.match(html, /<table>/);
+      assert.match(html, /<ul>/);
       assert.match(html, /name="name"/);
       assert.match(html, /name="label"/);
       assert.ok(!html.includes("<script"));
@@ -270,7 +270,7 @@ checks.push(
       assert.equal(response.status, 200);
       assert.ok(
         (await response.text()).includes(
-          "Copy this now, it will not be shown again",
+          "Copy it now, it will not be shown again",
         ),
         "show the one-time token warning",
       );
@@ -292,11 +292,16 @@ checks.push(
       });
       assert.equal(refused.headers.get("cache-control"), "no-store");
       assert.equal(refused.headers.get("referrer-policy"), "no-referrer");
-      await expectConsoleError(refused, 400, /Type the blob name exactly/);
+      await expectConsoleError(refused, 400, /Deletion was not confirmed/);
 
       const html = await (await consoleRequest(ctx)).text();
       assert.ok(html.includes(name));
-      assert.match(html, /name="confirmation"/);
+      assert.ok(html.includes(`href="/admin/blobs/${name}/delete"`));
+      const confirm = await consoleRequest(ctx, `/admin/blobs/${name}/delete`);
+      assert.equal(confirm.status, 200);
+      const confirmHtml = await confirm.text();
+      assert.match(confirmHtml, /cannot be undone/);
+      assert.ok(confirmHtml.includes(`name="confirmation" value="${name}"`));
       const deleted = await consoleRequest(ctx, `/admin/blobs/${name}/delete`, {
         method: "POST",
         form: { confirmation: name },
@@ -317,17 +322,17 @@ checks.push(
       assert.equal(response.status, 200);
       const result = await response.text();
       assert.ok(
-        result.includes("Copy this now, it will not be shown again"),
+        result.includes("Copy it now, it will not be shown again"),
         "show the one-time token warning",
       );
       assert.ok(
-        result.includes("Run this on the machine you are adding"),
+        result.includes("Run this on <strong>"),
         "show the destination machine instruction",
       );
       assert.ok(!result.includes(label));
       assert.ok(result.includes("&lt;img src=x onerror=&#39;x&#39;&gt;"));
       assert.ok(
-        result.includes("This command contains a secret"),
+        result.includes("It contains a secret"),
         "warn about keeping the token out of shell history",
       );
       assert.ok(result.includes("HISTCONTROL=ignorespace"));
@@ -339,6 +344,11 @@ checks.push(
       assert.ok(!listing.includes(token));
       assert.ok(!listing.includes(label));
       assert.ok(listing.includes("&lt;img src=x onerror=&#39;x&#39;&gt;"));
+      const confirm = await consoleRequest(ctx, `/admin/machines/${id}/revoke`);
+      assert.equal(confirm.status, 200);
+      const confirmHtml = await confirm.text();
+      assert.ok(!confirmHtml.includes(label));
+      assert.match(confirmHtml, /lose access immediately/);
       assert.equal((await ctx.request("/v1/blobs", { token })).status, 200);
       const revoked = await consoleRequest(
         ctx,
