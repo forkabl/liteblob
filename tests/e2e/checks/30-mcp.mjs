@@ -60,8 +60,8 @@ async function callError(client, name, args, code) {
     true,
     `${name} should fail: ${JSON.stringify(result)}`,
   );
-  const { error } = result.structuredContent;
-  assert.equal(error.code, code, error.message);
+  const error = result.structuredContent?.error;
+  assert.equal(error?.code, code, `${name}: ${JSON.stringify(result)}`);
   assert.deepEqual(
     JSON.parse(result.content[0].text),
     result.structuredContent,
@@ -353,7 +353,7 @@ export const checks = [
       const revoke = await ctx.admin(`/v1/admin/machines/${machine.id}`, {
         method: "DELETE",
       });
-      assert.equal(revoke.status, 200, await revoke.text());
+      assert.equal(revoke.status, 204, await revoke.text());
       await expectUnauthorized(await rawPost(ctx, { token: machine.token }));
 
       // The official client surfaces the 401 as a connect failure.
