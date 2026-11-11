@@ -11,6 +11,7 @@ const STATUS: Record<ErrorCode, [ContentfulStatusCode, string]> = {
   ALREADY_EXISTS: [409, "Already exists"],
   CONFLICT: [412, "Version conflict"],
   TOO_LARGE: [413, "Too large"],
+  UNSUPPORTED_MEDIA_TYPE: [415, "Unsupported media type"],
   PRECONDITION_REQUIRED: [428, "Precondition required"],
 };
 

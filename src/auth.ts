@@ -19,7 +19,12 @@ function basicPassword(request: Request): string | null {
   );
   if (!match?.[1]) return null;
   try {
-    const decoded = atob(match[1]);
+    // atob yields one code unit per byte; the credentials are UTF-8 (RFC 7617 charset).
+    const bytes = Uint8Array.from(atob(match[1]), (unit) => unit.charCodeAt(0));
+    const decoded = new TextDecoder("utf-8", {
+      fatal: true,
+      ignoreBOM: false,
+    }).decode(bytes);
     const colon = decoded.indexOf(":");
     return colon === -1 ? null : decoded.slice(colon + 1);
   } catch {
@@ -35,9 +40,7 @@ async function sameSecret(given: string, expected: string): Promise<boolean> {
   return crypto.subtle.timingSafeEqual(a, b);
 }
 
-/** True when the request carries the admin secret as a Bearer token or Basic password. */
-export async function isAdmin(request: Request, env: Env): Promise<boolean> {
-  const given = bearer(request) ?? basicPassword(request);
+async function isAdminSecret(given: string | null, env: Env): Promise<boolean> {
   return (
     given !== null &&
     env.ADMIN_SECRET.length > 0 &&
@@ -45,10 +48,23 @@ export async function isAdmin(request: Request, env: Env): Promise<boolean> {
   );
 }
 
+/**
+ * True when the request carries the admin secret as a Basic password. Only the
+ * console accepts Basic auth: browsers replay it automatically, so the console
+ * pairs it with an Origin check.
+ */
+export async function isAdmin(request: Request, env: Env): Promise<boolean> {
+  return isAdminSecret(basicPassword(request), env);
+}
+
+/**
+ * The admin API accepts only a Bearer admin secret. Browsers never attach
+ * Bearer headers on their own, so cross-site requests cannot reach it.
+ */
 export async function adminSession(
   c: Context<{ Bindings: Env }>,
 ): Promise<AdminSession> {
-  if (!(await isAdmin(c.req.raw, c.env)))
+  if (!(await isAdminSecret(bearer(c.req.raw), c.env)))
     throw new LiteblobError("UNAUTHORIZED", "Admin secret required");
   return new AdminSession(c.env);
 }

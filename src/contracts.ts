@@ -18,7 +18,8 @@ export type ErrorCode =
   | "CONFLICT"
   | "ALREADY_EXISTS"
   | "PRECONDITION_REQUIRED"
-  | "TOO_LARGE";
+  | "TOO_LARGE"
+  | "UNSUPPORTED_MEDIA_TYPE";
 
 export interface ErrorBody {
   code: ErrorCode;
