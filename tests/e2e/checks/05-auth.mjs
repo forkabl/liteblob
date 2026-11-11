@@ -9,7 +9,7 @@ export const checks = [
       for (const [method, path] of [
         ["GET", "/v1/blobs/Not_A_Blob/entries"],
         ["GET", "/v1/blobs/missing/entries/a//b"],
-        ["PUT", "/v1/blobs/missing/entries/.."],
+        ["PUT", "/v1/blobs/missing/entries/bad%20path"],
         ["GET", "/v1/search?q="],
         ["GET", "/v1/blobs/missing/search?q="],
       ]) {
