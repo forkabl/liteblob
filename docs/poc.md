@@ -93,6 +93,8 @@ POST   /v1/admin/machines     {label}         add machine; returns the token onc
 DELETE /v1/admin/machines/:id                 revoke machine
 ```
 
+The machine creation response includes `install_command`, which contains a secret. Keep it out of shell history: use a leading space with `HISTCONTROL=ignorespace` or `ignoreboth`, or delete the history line.
+
 ### Other routes
 
 ```text

@@ -5,6 +5,17 @@ import { LiteblobError } from "../contracts";
 export const adminRoutes = new Hono<{ Bindings: Env }>();
 
 async function field(request: Request, key: string): Promise<string> {
+  const mediaType = request.headers
+    .get("Content-Type")
+    ?.split(";", 1)[0]
+    ?.trim()
+    .toLowerCase();
+  if (mediaType !== "application/json") {
+    throw new LiteblobError(
+      "UNSUPPORTED_MEDIA_TYPE",
+      "Content-Type must be application/json",
+    );
+  }
   let body: unknown;
   try {
     body = await request.json();

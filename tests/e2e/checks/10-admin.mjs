@@ -1,3 +1,8 @@
+import { spawn } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { assert, unique } from "../lib.mjs";
 
 export const checks = [
@@ -321,6 +326,11 @@ checks.push(
       );
       assert.ok(!result.includes(label));
       assert.ok(result.includes("&lt;img src=x onerror=&#39;x&#39;&gt;"));
+      assert.ok(
+        result.includes("This command contains a secret"),
+        "warn about keeping the token out of shell history",
+      );
+      assert.ok(result.includes("HISTCONTROL=ignorespace"));
       const token = result.match(/lb_[0-9a-f]{16}_[A-Za-z0-9_-]{43}/)?.[0];
       assert.ok(token, "result includes the one-time machine token");
       const id = token.split("_")[1];
@@ -399,5 +409,147 @@ checks.push({
       json: { name },
     });
     await ctx.expectProblem(api, 409, "ALREADY_EXISTS");
+  },
+});
+
+checks.push({
+  name: "admin: require Bearer auth and application/json on writes",
+  async run(ctx) {
+    for (const path of ["/v1/admin/blobs", "/v1/admin/machines"]) {
+      const payload = JSON.stringify({
+        name: unique("media-type"),
+        label: unique("media-machine"),
+      });
+      await ctx.expectProblem(
+        await ctx.request(path, { headers: { Authorization: basicAuth(ctx) } }),
+        401,
+        "UNAUTHORIZED",
+      );
+      await ctx.expectProblem(
+        await ctx.request(path, {
+          method: "POST",
+          headers: {
+            Authorization: basicAuth(ctx),
+            "Content-Type": "text/plain",
+            Origin: "https://evil.invalid",
+          },
+          body: payload,
+        }),
+        401,
+        "UNAUTHORIZED",
+      );
+      await ctx.expectProblem(
+        await ctx.admin(path, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain" },
+          body: payload,
+        }),
+        415,
+        "UNSUPPORTED_MEDIA_TYPE",
+      );
+      await ctx.expectProblem(
+        await ctx.admin(path, {
+          method: "POST",
+          body: payload,
+        }),
+        415,
+        "UNSUPPORTED_MEDIA_TYPE",
+      );
+    }
+    const name = unique("charset");
+    assert.equal(
+      (
+        await ctx.admin("/v1/admin/blobs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+          body: JSON.stringify({ name }),
+        })
+      ).status,
+      201,
+    );
+  },
+});
+
+checks.push({
+  name: "console: accept a UTF-8 admin password on a fresh Worker",
+  async run() {
+    const dir = await mkdtemp(join(tmpdir(), "liteblob-unicode-auth-"));
+    const secret = `${crypto.randomUUID()}-café-東京`;
+    const envFile = join(dir, ".dev.vars");
+    await writeFile(envFile, `ADMIN_SECRET=${JSON.stringify(secret)}\n`, {
+      mode: 0o600,
+    });
+    const reservation = createServer();
+    await new Promise((resolve) => reservation.listen(0, "127.0.0.1", resolve));
+    const { port } = reservation.address();
+    await new Promise((resolve) => reservation.close(resolve));
+    const worker = spawn(
+      process.execPath,
+      [
+        new URL(
+          "../../../node_modules/wrangler/bin/wrangler.js",
+          import.meta.url,
+        ).pathname,
+        "dev",
+        "--ip",
+        "127.0.0.1",
+        "--port",
+        String(port),
+        "--persist-to",
+        join(dir, "state"),
+        "--env-file",
+        envFile,
+        "--show-interactive-dev-session=false",
+      ],
+      {
+        stdio: "ignore",
+        env: { ...process.env, WRANGLER_SEND_METRICS: "false" },
+      },
+    );
+    const exited = new Promise((resolve) => worker.once("exit", resolve));
+    try {
+      const origin = `http://127.0.0.1:${port}`;
+      const deadline = Date.now() + 30_000;
+      let ready = false;
+      while (Date.now() < deadline && worker.exitCode === null) {
+        try {
+          if (
+            (
+              await fetch(`${origin}/healthz`, {
+                signal: AbortSignal.timeout(500),
+              })
+            ).ok
+          ) {
+            ready = true;
+            break;
+          }
+        } catch {}
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      assert.ok(ready, "isolated Unicode-password Worker starts");
+      const Authorization = `Basic ${Buffer.from(`any-user:${secret}`, "utf8").toString("base64")}`;
+      const response = await fetch(`${origin}/admin`, {
+        headers: { Authorization },
+      });
+      assert.equal(
+        response.status,
+        200,
+        "Unicode Basic password authenticates",
+      );
+      assert.equal(
+        (
+          await fetch(`${origin}/v1/admin/blobs`, {
+            headers: { Authorization },
+          })
+        ).status,
+        401,
+        "Basic remains console-only",
+      );
+    } finally {
+      if (worker.exitCode === null && worker.signalCode === null)
+        worker.kill("SIGTERM");
+      await exited;
+      await rm(dir, { recursive: true, force: true });
+    }
   },
 });

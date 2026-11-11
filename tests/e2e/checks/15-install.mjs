@@ -3,6 +3,7 @@ import {
   chmod,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   rm,
   symlink,
@@ -35,9 +36,20 @@ async function fixture(ctx, clients = true) {
   const dir = await mkdtemp(join(tmpdir(), "liteblob-install-"));
   const bin = join(dir, "bin");
   const home = join(dir, "home");
-  await Promise.all([mkdir(bin), mkdir(home)]);
+  const temporary = join(dir, "tmp");
+  await Promise.all([mkdir(bin), mkdir(home), mkdir(temporary)]);
   // Only the requested client stubs and standard POSIX utilities are on PATH.
-  for (const name of ["curl", "mkdir", "chmod"]) {
+  for (const name of [
+    "curl",
+    "sh",
+    "mkdir",
+    "chmod",
+    "mktemp",
+    "cp",
+    "mv",
+    "rm",
+    "sed",
+  ]) {
     const located = await run("/bin/sh", ["-c", `command -v ${name}`], {
       PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
     });
@@ -50,7 +62,7 @@ async function fixture(ctx, clients = true) {
       const stub = join(bin, name);
       await writeFile(
         stub,
-        `#!${process.execPath}\nimport { appendFileSync } from "node:fs";\nappendFileSync(process.env.INSTALL_LOG, JSON.stringify({ cli: ${JSON.stringify(name)}, args: process.argv.slice(2) }) + "\\n");\nif (${JSON.stringify(name)} === "claude" && process.argv[3] === "remove") process.exit(1);\n`,
+        `#!${process.execPath}\nimport { appendFileSync, fstatSync, existsSync, readFileSync, writeFileSync } from "node:fs";\nconst cli = ${JSON.stringify(name)}; const args = process.argv.slice(2);\nappendFileSync(process.env.INSTALL_LOG, JSON.stringify({ cli, args, nullStdin: fstatSync(0).isCharacterDevice() }) + "\\n");\nif (process.env.INSTALL_FAIL === cli + ":" + args[1]) { console.error(process.env.INSTALL_FAILURE_REASON); process.exit(1); }\nif (cli === "codex" && args[1] === "remove") { const config = process.env.CODEX_HOME + "/config.toml"; if (existsSync(config)) writeFileSync(config, readFileSync(config, "utf8").replace(/\\n?\\[mcp_servers\\.liteblob\\][\\s\\S]*$/, "")); }\nif (cli === "claude" && args[1] === "remove") process.exit(1);\n`,
       );
       await chmod(stub, 0o700);
     }
@@ -64,13 +76,25 @@ async function fixture(ctx, clients = true) {
     HOME: home,
     CODEX_HOME: join(home, ".codex"),
     INSTALL_LOG: log,
+    TMPDIR: temporary,
   };
   return {
     dir,
     home,
     script,
     env,
-    execute: (token) => run("/bin/sh", [script, token], env),
+    execute: (token) =>
+      run(
+        "/bin/sh",
+        [
+          "-c",
+          'curl -fsSL "$1/install.sh" | sh -s -- "$2"',
+          "liteblob-install",
+          ctx.url,
+          token,
+        ],
+        env,
+      ),
     async commands() {
       try {
         return (await readFile(log, "utf8"))
@@ -181,6 +205,7 @@ export const checks = [
               ],
             },
             { cli: "codex", args: ["mcp", "remove", "liteblob"] },
+            { cli: "codex", args: ["mcp", "get", "liteblob"] },
           ],
         );
         const config = await readFile(
@@ -193,6 +218,11 @@ export const checks = [
           ),
         );
         assert.ok(!config.includes("bearer_token_env_var"));
+        assert.ok(
+          commands.every((command) => command.nullStdin),
+          "client commands get /dev/null on stdin",
+        );
+        assert.deepEqual(await readdir(test.env.TMPDIR), []);
       } finally {
         await test.close();
       }
@@ -238,3 +268,216 @@ export const checks = [
     },
   },
 ];
+
+async function realCodex() {
+  const result = await run("/bin/sh", ["-c", "command -v codex"], process.env);
+  if (result.code === 0 && result.stdout.trim()) return result.stdout.trim();
+  console.log("     skipping real Codex parser checks: codex is not on PATH");
+  return null;
+}
+
+checks.push(
+  {
+    name: "install: restore inline-table Codex configuration when real validation fails",
+    async run(ctx) {
+      const codex = await realCodex();
+      if (!codex) return;
+      const { token } = await ctx.addMachine();
+      const test = await fixture(ctx);
+      try {
+        await rm(join(test.env.PATH, "codex"));
+        await symlink(codex, join(test.env.PATH, "codex"));
+        await mkdir(test.env.CODEX_HOME);
+        const config = join(test.env.CODEX_HOME, "config.toml");
+        const before = 'mcp_servers = { other = { command = "echo" } }\n';
+        await writeFile(config, before);
+        const result = await test.execute(token);
+        assert.notEqual(
+          result.code,
+          0,
+          "unrepresentable config must fail installation",
+        );
+        assert.equal(await readFile(config, "utf8"), before);
+        assert.ok(!result.stdout.includes("Configured Liteblob in Codex"));
+        assert.match(result.stdout, /Manual setup/);
+        assert.match(result.stderr, /inline table/);
+        assert.ok(!result.stderr.includes(token));
+        const parsed = await run(
+          codex,
+          ["mcp", "get", "other", "--json"],
+          test.env,
+        );
+        assert.equal(
+          parsed.code,
+          0,
+          "restored config remains valid to real Codex",
+        );
+        assert.ok(
+          !(await readdir(test.env.CODEX_HOME)).some((name) =>
+            name.startsWith(".liteblob-backup."),
+          ),
+        );
+        assert.deepEqual(await readdir(test.env.TMPDIR), []);
+      } finally {
+        await test.close();
+      }
+    },
+  },
+  {
+    name: "install: real Codex re-install preserves unrelated configuration",
+    async run(ctx) {
+      const codex = await realCodex();
+      if (!codex) return;
+      const { token } = await ctx.addMachine();
+      const test = await fixture(ctx);
+      try {
+        await rm(join(test.env.PATH, "codex"));
+        await symlink(codex, join(test.env.PATH, "codex"));
+        await mkdir(test.env.CODEX_HOME);
+        const config = join(test.env.CODEX_HOME, "config.toml");
+        await writeFile(
+          config,
+          '[mcp_servers.other]\ncommand = "echo"\n\n[mcp_servers.liteblob]\nurl = "https://old.invalid/mcp"\n',
+        );
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const result = await test.execute(token);
+          assert.equal(result.code, 0, "real Codex installation succeeds");
+          const parsed = await run(
+            codex,
+            ["mcp", "get", "liteblob", "--json"],
+            test.env,
+          );
+          assert.equal(parsed.code, 0);
+          const { transport } = JSON.parse(parsed.stdout);
+          assert.equal(transport.url, `${ctx.url}/mcp`);
+          assert.ok(transport.http_headers.Authorization === `Bearer ${token}`);
+          assert.equal(
+            (await run(codex, ["mcp", "get", "other", "--json"], test.env))
+              .code,
+            0,
+          );
+          assert.equal(
+            (await readFile(config, "utf8")).split("[mcp_servers.liteblob]")
+              .length - 1,
+            1,
+          );
+        }
+        assert.deepEqual(await readdir(test.env.TMPDIR), []);
+      } finally {
+        await test.close();
+      }
+    },
+  },
+  {
+    name: "install: leave a symlinked Codex config untouched and offer manual setup",
+    async run(ctx) {
+      const { token } = await ctx.addMachine();
+      const test = await fixture(ctx);
+      try {
+        await mkdir(test.env.CODEX_HOME);
+        const target = join(test.home, "dotfiles.toml");
+        const before = '[mcp_servers.other]\ncommand = "echo"\n';
+        await writeFile(target, before);
+        await symlink(target, join(test.env.CODEX_HOME, "config.toml"));
+        const result = await test.execute(token);
+        assert.notEqual(result.code, 0);
+        assert.equal(await readFile(target, "utf8"), before);
+        assert.match(result.stderr, /symlink/);
+        assert.match(result.stdout, /Manual setup/);
+        assert.ok(!(await test.commands()).some(({ cli }) => cli === "codex"));
+        assert.deepEqual(await readdir(test.env.TMPDIR), []);
+      } finally {
+        await test.close();
+      }
+    },
+  },
+  {
+    name: "install: report CLI reasons, redact the token and roll back Codex failures",
+    async run(ctx) {
+      const { token } = await ctx.addMachine();
+      for (const failure of ["claude:add", "codex:remove", "codex:get"]) {
+        const test = await fixture(ctx);
+        try {
+          test.env.INSTALL_FAIL = failure;
+          test.env.INSTALL_FAILURE_REASON = `permission denied for ${token}`;
+          await mkdir(test.env.CODEX_HOME);
+          const config = join(test.env.CODEX_HOME, "config.toml");
+          const before = '[mcp_servers.other]\ncommand = "echo"\n';
+          await writeFile(config, before);
+          const result = await test.execute(token);
+          assert.notEqual(result.code, 0);
+          assert.match(result.stderr, /permission denied/);
+          assert.ok(!result.stderr.includes(token));
+          assert.ok(!result.stdout.includes(token));
+          assert.equal(await readFile(config, "utf8"), before);
+          assert.match(result.stdout, /Manual setup/);
+          assert.deepEqual(await readdir(test.env.TMPDIR), []);
+          assert.deepEqual(await readdir(test.env.CODEX_HOME), ["config.toml"]);
+        } finally {
+          await test.close();
+        }
+      }
+    },
+  },
+  {
+    name: "install: truncated downloads execute no installer operations",
+    async run(ctx) {
+      const { token } = await ctx.addMachine();
+      const test = await fixture(ctx);
+      try {
+        const script = await readFile(test.script, "utf8");
+        const partial = join(test.dir, "truncated.sh");
+        await writeFile(
+          partial,
+          script.slice(0, Math.floor(script.length * 0.8)),
+        );
+        const curl = join(test.env.PATH, "curl");
+        await rm(curl);
+        await writeFile(
+          curl,
+          `#!${process.execPath}\nimport { readFileSync } from "node:fs";\nprocess.stdout.write(readFileSync(${JSON.stringify(partial)}));\nprocess.exit(18);\n`,
+        );
+        await chmod(curl, 0o700);
+        const result = await test.execute(token);
+        assert.notEqual(result.code, 0);
+        assert.deepEqual(await test.commands(), []);
+        const machine = (
+          await (await ctx.admin("/v1/admin/machines")).json()
+        ).machines.find(({ id }) => id === token.split("_")[1]);
+        assert.equal(
+          machine.last_used_at,
+          null,
+          "truncated download never verifies the token",
+        );
+      } finally {
+        await test.close();
+      }
+    },
+  },
+  {
+    name: "install: send the verification token through curl stdin without exposing it in argv",
+    async run(ctx) {
+      const { token } = await ctx.addMachine();
+      const test = await fixture(ctx, false);
+      try {
+        const located = await run("/bin/sh", ["-c", "command -v curl"], {
+          PATH: "/usr/bin:/bin",
+        });
+        const realCurl = located.stdout.trim();
+        const curl = join(test.env.PATH, "curl");
+        await rm(curl);
+        await writeFile(
+          curl,
+          `#!${process.execPath}\nimport { spawnSync } from "node:child_process";\nimport { appendFileSync, readFileSync } from "node:fs";\nconst args = process.argv.slice(2);\nconst input = args.includes("@-") ? readFileSync(0) : undefined;\nif (args.includes("-H")) appendFileSync(process.env.INSTALL_LOG, JSON.stringify({ stdinHeader: Boolean(input?.toString().startsWith("Authorization: Bearer ")), tokenInArgv: args.some(arg => arg.includes("lb_")) }) + "\\n");\nconst result = spawnSync(${JSON.stringify(realCurl)}, args, { ...(input ? { input } : { stdio: "inherit" }) });\nif (input) { process.stdout.write(result.stdout); process.stderr.write(result.stderr); }\nprocess.exit(result.status ?? 1);\n`,
+        );
+        await chmod(curl, 0o700);
+        assert.equal((await test.execute(token)).code, 0);
+        assert.deepEqual(await test.commands(), [
+          { stdinHeader: true, tokenInArgv: false },
+        ]);
+      } finally {
+        await test.close();
+      }
+    },
+  },
+);

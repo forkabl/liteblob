@@ -175,7 +175,7 @@ consoleRoutes.post("/machines", async (c) => {
   return c.html(
     page(
       "Machine added",
-      `<section><h2>Machine added: ${escapeHtml(machine.label)}</h2><p class="warning">Copy this now, it will not be shown again.</p><dl><dt>Machine token</dt><dd><code class="secret">${escapeHtml(token)}</code></dd><dt>Install command</dt><dd><code class="secret">${escapeHtml(command)}</code></dd></dl><p>Run this on the machine you are adding to connect Claude Code and Codex.</p><a class="back" href="/admin">Back to admin</a></section>`,
+      `<section><h2>Machine added: ${escapeHtml(machine.label)}</h2><p class="warning">Copy this now, it will not be shown again.</p><dl><dt>Machine token</dt><dd><code class="secret">${escapeHtml(token)}</code></dd><dt>Install command</dt><dd><code class="secret">${escapeHtml(command)}</code></dd></dl><p class="muted">This command contains a secret. Keep it out of shell history: use a leading space with <code>HISTCONTROL=ignorespace</code> or <code>ignoreboth</code>, or delete the history line.</p><p>Run this on the machine you are adding to connect Claude Code and Codex.</p><a class="back" href="/admin">Back to admin</a></section>`,
     ),
   );
 });
