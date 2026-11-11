@@ -22,27 +22,78 @@ const escapeHtml = (value: string): string =>
     }
   });
 
-function page(title: string, content: string): string {
+// The Forkabl mark, inlined because the CSP allows no external resources.
+const MARK = `<svg viewBox="0 0 64 64" aria-hidden="true"><mask id="fmask"><rect width="64" height="64" fill="white"/><path d="M22.9 49V27.69h-3.54v-4.17h3.54V21.9q0-3.16 1.77-5.03Q26.45 15 30.18 15h4.55v4.17h-3.83q-2.92 0-2.92 3.01v1.34h6.37v4.17h-6.37V49Z" fill="black"/><path d="M38.46 49v-6.03h6.18V49Z" fill="black"/></mask><rect width="64" height="64" fill="#18181b" mask="url(#fmask)"/></svg>`;
+
+// Matches forkabl.com: white, zinc greys, hairlines, square corners.
+const STYLE = `
+:root{--fg:#18181b;--text:#52525b;--muted:#71717a;--line:#e4e4e7;--soft:#fafafa;--danger:#b91c1c;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color-scheme:light}
+*{box-sizing:border-box}
+body{margin:0;background:#fff;color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased}
+a{color:inherit}
+:focus-visible{outline:2px solid var(--fg);outline-offset:2px}
+.bar{display:flex;align-items:center;justify-content:space-between;gap:16px;height:56px;padding:0 24px;border-bottom:1px solid var(--line)}
+.brand{display:inline-flex;align-items:center;gap:8px;font-size:15px;font-weight:500;letter-spacing:-.02em;text-decoration:none}
+.brand svg{display:block;width:20px;height:20px}
+.host{overflow:hidden;color:var(--muted);font:12px var(--mono);text-overflow:ellipsis;white-space:nowrap}
+main{max-width:640px;margin:0 auto;padding:32px 24px 64px}
+section+section{margin-top:40px}
+h1{margin:0 0 8px;font-size:20px;font-weight:500;letter-spacing:-.02em}
+h2{margin:0 0 12px;color:var(--muted);font:500 11px var(--mono);letter-spacing:.14em;text-transform:uppercase}
+p{margin:0;color:var(--text)}
+.add{display:flex;margin-bottom:12px}
+input{flex:1;min-width:0;height:36px;margin:0;padding:0 10px;border:1px solid var(--line);border-radius:0;background:#fff;color:var(--fg);font:inherit}
+input::placeholder{color:#a1a1aa}
+input:focus{border-color:var(--fg);outline:none}
+button,.button{display:inline-flex;align-items:center;justify-content:center;height:36px;margin:0;padding:0 14px;border:1px solid var(--fg);border-radius:0;background:var(--fg);color:#fff;font:inherit;font-weight:500;text-decoration:none;white-space:nowrap;cursor:pointer}
+.add button{margin-left:-1px}
+button:hover,.button:hover{background:#fff;color:var(--fg)}
+button.danger{border-color:var(--danger);background:var(--danger)}
+button.danger:hover{background:#fff;color:var(--danger)}
+.quiet{border-color:var(--line);background:#fff;color:var(--fg)}
+.quiet:hover{border-color:var(--fg)}
+ul{margin:0;padding:0;border-top:1px solid var(--line);list-style:none}
+li{display:flex;align-items:center;gap:16px;min-height:44px;padding:8px 0;border-bottom:1px solid var(--line)}
+.name{min-width:0;overflow-wrap:anywhere}
+.blob{font:13px var(--mono)}
+h1 .blob{font-family:var(--mono);font-size:.9em;letter-spacing:0}
+.meta{margin-left:auto;color:var(--muted);font-size:13px;white-space:nowrap}
+.meta code{font:12px var(--mono)}
+.remove{color:var(--muted);font-size:13px;text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:3px}
+.remove:hover{color:var(--danger);text-decoration-color:currentColor}
+.empty{color:var(--muted)}
+.actions{display:flex;gap:8px;margin-top:20px}
+.command{margin:16px 0 0;padding:12px 14px;border:1px solid var(--line);background:var(--soft);font:13px/1.6 var(--mono);white-space:pre-wrap;word-break:break-all;user-select:all}
+.note{margin-top:8px;color:var(--muted);font-size:13px}
+.note code{font:12px var(--mono)}
+@media(max-width:560px){.bar{padding:0 16px}main{padding:24px 16px 48px}li{flex-wrap:wrap;gap:4px 12px}.meta{margin-left:0;order:3;flex-basis:100%}.remove{margin-left:auto}}
+`;
+
+function page(title: string, host: string, content: string): string {
   return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)} | Liteblob</title>
-<style>
-:root{font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#19232e;background:#f6f8fa;line-height:1.5;color-scheme:light}
-*{box-sizing:border-box}body{margin:0}main{max-width:1120px;margin:0 auto;padding:40px 24px 64px}header{margin-bottom:32px}h1{font-size:28px;letter-spacing:-.7px;margin:0 0 4px}h2{font-size:20px;margin:0}p{margin:8px 0 16px}.muted{color:#526171}section{background:#fff;border:1px solid #d7dfe6;border-radius:10px;margin-top:24px;padding:24px}.section-head{display:flex;justify-content:space-between;gap:20px;align-items:center;margin-bottom:20px}.create{display:flex;align-items:end;gap:10px;flex-wrap:wrap}label{display:block;font-size:13px;font-weight:600}input{display:block;margin-top:6px;padding:9px 11px;border:1px solid #9ba9b6;border-radius:5px;font:inherit;max-width:100%;width:220px}button,.back{display:inline-block;padding:10px 14px;border:1px solid transparent;border-radius:5px;background:#234c76;color:white;font:inherit;font-size:13px;font-weight:600;cursor:pointer;text-decoration:none;white-space:nowrap}button:hover,.back:hover{background:#173956}button.danger{background:#fff;border-color:#d8a5a5;color:#a02323}button.danger:hover{background:#fff2f2}input:focus-visible,button:focus-visible,a:focus-visible{outline:3px solid #87b7e2;outline-offset:3px}.table-scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;text-align:left;font-size:13px}caption{text-align:left;color:#526171;padding-bottom:12px}th{color:#526171;font-weight:600;border-bottom:1px solid #d7dfe6;white-space:nowrap}th,td{padding:14px 12px;vertical-align:top}th:first-child,td:first-child{padding-left:0}th:last-child,td:last-child{padding-right:0}td{border-bottom:1px solid #edf0f3}tbody th,tbody td{vertical-align:middle}tbody form{display:flex;align-items:center}tbody input,tbody button{height:40px;padding-block:8px;line-height:22px}tbody th{color:inherit;border-bottom:1px solid #edf0f3}tbody tr:last-child th,tbody tr:last-child td{border-bottom:0}code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;white-space:nowrap}.delete{display:flex;gap:8px;align-items:center;min-width:250px}.delete input{width:180px;min-width:160px;margin:0;font-weight:400}.visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}.empty{color:#526171;padding:24px 0}.warning{border-left:4px solid #b47813;background:#fff8e8;padding:14px 18px}.secret{display:block;white-space:pre-wrap;overflow-wrap:anywhere;background:#f3f6f9;border:1px solid #d7dfe6;padding:16px;border-radius:5px;font-size:14px}dt{font-weight:600;margin-top:24px}dd{margin:8px 0 24px}.machine-label{max-width:220px;overflow-wrap:anywhere}.date,.size{white-space:nowrap}.table-scroll{overscroll-behavior-x:contain}caption{white-space:normal;max-width:100%}
-@media(max-width:720px){main{padding:24px 16px 40px}section{padding:18px}.section-head{display:block}.create{margin-top:16px}.create label{flex:1;min-width:150px}input{width:100%}h1{font-size:25px}}
-</style></head><body><main><header><h1>Liteblob</h1><p class="muted">Your shared store for agent sessions.</p></header>${content}</main></body></html>`;
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)} | Liteblob</title><style>${STYLE}</style></head>
+<body><header class="bar"><a class="brand" href="/admin">${MARK}<span>Liteblob</span></a><span class="host">${escapeHtml(host)}</span></header><main>${content}</main></body></html>`;
 }
 
-function date(value: string | null): string {
-  return value === null
-    ? "Never"
-    : escapeHtml(value.replace("T", " ").replace(/\.\d+Z$/, " UTC"));
-}
+const hostOf = (url: string): string => new URL(url).host;
 
 function size(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
+
+function ago(value: string | null): string {
+  if (value === null) return "never used";
+  const seconds = Math.max(0, (Date.now() - Date.parse(value)) / 1000);
+  if (seconds < 60) return "used just now";
+  if (seconds < 3600) return `used ${Math.floor(seconds / 60)}m ago`;
+  if (seconds < 86400) return `used ${Math.floor(seconds / 3600)}h ago`;
+  return `used ${Math.floor(seconds / 86400)}d ago`;
+}
+
+const entries = (count: number): string =>
+  `${count} ${count === 1 ? "entry" : "entries"}`;
 
 async function formField(request: Request, name: string): Promise<string> {
   let form: FormData;
@@ -58,6 +109,14 @@ async function formField(request: Request, name: string): Promise<string> {
   return values[0];
 }
 
+function errorPage(host: string, title: string, message: string): string {
+  return page(
+    title,
+    host,
+    `<h1>${escapeHtml(title)}</h1><p>${escapeHtml(message)}</p><div class="actions"><a class="button quiet" href="/admin">Back to admin</a></div>`,
+  );
+}
+
 consoleRoutes.use("*", async (c, next) => {
   const secure = () => {
     c.header(
@@ -68,6 +127,7 @@ consoleRoutes.use("*", async (c, next) => {
     c.header("Referrer-Policy", "no-referrer");
   };
   secure();
+  const host = hostOf(c.req.url);
   if (
     !/^Basic\s/i.test(c.req.header("Authorization") ?? "") ||
     !(await isAdmin(c.req.raw, c.env))
@@ -80,7 +140,7 @@ consoleRoutes.use("*", async (c, next) => {
     );
     response.headers.set("Content-Type", "text/html; charset=utf-8");
     return c.newResponse(
-      errorPage("Sign in required", "Admin password required"),
+      errorPage(host, "Sign in required", "Admin password required"),
       response,
     );
   }
@@ -93,6 +153,7 @@ consoleRoutes.use("*", async (c, next) => {
     if (!valid) {
       return c.html(
         errorPage(
+          host,
           "Submission blocked",
           "A same-origin form submission is required",
         ),
@@ -104,24 +165,21 @@ consoleRoutes.use("*", async (c, next) => {
   secure();
 });
 
-function errorPage(title: string, message: string): string {
-  return page(
-    title,
-    `<section><h2>${escapeHtml(title)}</h2><p>${escapeHtml(message)}</p><a class="back" href="/admin">Back to admin</a></section>`,
-  );
-}
-
 consoleRoutes.onError((error, c) => {
+  const host = hostOf(c.req.url);
   if (error instanceof LiteblobError) {
     const response = problem(error);
     response.headers.set("Content-Type", "text/html; charset=utf-8");
     return c.newResponse(
-      errorPage("Request could not be completed", error.message),
+      errorPage(host, "Request could not be completed", error.message),
       response,
     );
   }
   console.error("console error", error);
-  return c.html(errorPage("Something went wrong", "Please try again."), 500);
+  return c.html(
+    errorPage(host, "Something went wrong", "Please try again."),
+    500,
+  );
 });
 
 consoleRoutes.get("/", async (c) => {
@@ -130,24 +188,27 @@ consoleRoutes.get("/", async (c) => {
     session.listBlobs(),
     session.listMachines(),
   ]);
-  const blobRows = blobs
-    .map(
-      (blob) =>
-        `<tr><th scope="row"><code>${escapeHtml(blob.name)}</code></th><td>${blob.entries}</td><td class="size">${size(blob.bytes)}</td><td class="date">${date(blob.created_at)}</td><td><form class="delete" method="post" action="/admin/blobs/${escapeHtml(blob.name)}/delete"><label class="visually-hidden" for="delete-${escapeHtml(blob.name)}">Type ${escapeHtml(blob.name)} to confirm deletion</label><input id="delete-${escapeHtml(blob.name)}" name="confirmation" placeholder="${escapeHtml(blob.name)}" autocomplete="off" required><button class="danger" type="submit">Delete</button></form></td></tr>`,
-    )
-    .join("");
-  const machineRows = machines
-    .map(
-      (machine) =>
-        `<tr><th class="machine-label" scope="row">${escapeHtml(machine.label)}</th><td><code>${escapeHtml(machine.id)}</code></td><td class="date">${date(machine.created_at)}</td><td class="date">${date(machine.last_used_at)}</td><td><form method="post" action="/admin/machines/${escapeHtml(machine.id)}/revoke"><button class="danger" type="submit" aria-label="Revoke ${escapeHtml(machine.label)}">Revoke</button></form></td></tr>`,
-    )
-    .join("");
+  const blobRows =
+    blobs
+      .map((blob) => {
+        const name = escapeHtml(blob.name);
+        return `<li><span class="name blob">${name}</span><span class="meta">${entries(blob.entries)} · ${size(blob.bytes)}</span><a class="remove" href="/admin/blobs/${name}/delete" aria-label="Delete ${name}">Delete</a></li>`;
+      })
+      .join("") || '<li class="empty">No blobs yet.</li>';
+  const machineRows =
+    machines
+      .map((machine) => {
+        const label = escapeHtml(machine.label);
+        const id = escapeHtml(machine.id);
+        return `<li><span class="name">${label}</span><span class="meta"><code>${id}</code> · ${ago(machine.last_used_at)}</span><a class="remove" href="/admin/machines/${id}/revoke" aria-label="Revoke ${label}">Revoke</a></li>`;
+      })
+      .join("") || '<li class="empty">No machines yet.</li>';
   return c.html(
     page(
       "Admin",
-      `
-<section aria-labelledby="blobs-heading"><div class="section-head"><h2 id="blobs-heading">Blobs</h2><form class="create" method="post" action="/admin/blobs"><label>Blob name<input name="name" pattern="[a-z0-9][a-z0-9-]{0,62}" maxlength="63" placeholder="my-notes" required></label><button type="submit">Create blob</button></form></div><p class="muted">Deleting a blob permanently removes all its entries.</p><div class="table-scroll" tabindex="0" role="region" aria-label="Blobs table"><table><caption class="visually-hidden">Blobs</caption><thead><tr><th scope="col">Name</th><th scope="col">Entries</th><th scope="col">Size</th><th scope="col">Created</th><th scope="col">Delete blob</th></tr></thead><tbody>${blobRows || '<tr><td class="empty" colspan="5">No blobs yet. Create one to get started.</td></tr>'}</tbody></table></div></section>
-<section aria-labelledby="machines-heading"><div class="section-head"><h2 id="machines-heading">Machines</h2><form class="create" method="post" action="/admin/machines"><label>Machine label<input name="label" maxlength="64" placeholder="macbook" required></label><button type="submit">Add machine</button></form></div><p class="muted">Each machine can read and write every blob. Revoke access at any time.</p><div class="table-scroll" tabindex="0" role="region" aria-label="Machines table"><table><caption class="visually-hidden">Machines</caption><thead><tr><th scope="col">Label</th><th scope="col">ID</th><th scope="col">Created</th><th scope="col">Last used</th><th scope="col">Access</th></tr></thead><tbody>${machineRows || '<tr><td class="empty" colspan="5">No machines yet. Add one to connect your agents.</td></tr>'}</tbody></table></div></section>`,
+      hostOf(c.req.url),
+      `<section aria-labelledby="blobs"><h2 id="blobs">Blobs</h2><form class="add" method="post" action="/admin/blobs"><input name="name" aria-label="New blob name" placeholder="new-blob-name" pattern="[a-z0-9][a-z0-9-]{0,62}" maxlength="63" autocomplete="off" required><button type="submit">Create</button></form><ul>${blobRows}</ul></section>
+<section aria-labelledby="machines"><h2 id="machines">Machines</h2><form class="add" method="post" action="/admin/machines"><input name="label" aria-label="New machine label" placeholder="Machine label, e.g. macbook" maxlength="64" autocomplete="off" required><button type="submit">Add</button></form><ul>${machineRows}</ul></section>`,
     ),
   );
 });
@@ -156,17 +217,32 @@ consoleRoutes.post("/blobs", async (c) => {
   await new AdminSession(c.env).createBlob(await formField(c.req.raw, "name"));
   return c.redirect("/admin", 303);
 });
+
+consoleRoutes.get("/blobs/:blob/delete", async (c) => {
+  const name = c.req.param("blob");
+  const blob = (await new AdminSession(c.env).listBlobs()).find(
+    (candidate) => candidate.name === name,
+  );
+  if (!blob) throw new LiteblobError("NOT_FOUND", `Blob '${name}' not found`);
+  const escaped = escapeHtml(blob.name);
+  return c.html(
+    page(
+      `Delete ${blob.name}`,
+      hostOf(c.req.url),
+      `<h1>Delete <span class="blob">${escaped}</span>?</h1><p>This permanently removes ${entries(blob.entries)} (${size(blob.bytes)}). It cannot be undone.</p><form class="actions" method="post" action="/admin/blobs/${escaped}/delete"><input type="hidden" name="confirmation" value="${escaped}"><button class="danger" type="submit">Delete blob</button><a class="button quiet" href="/admin">Cancel</a></form>`,
+    ),
+  );
+});
+
 consoleRoutes.post("/blobs/:blob/delete", async (c) => {
   const name = c.req.param("blob");
   if ((await formField(c.req.raw, "confirmation")) !== name) {
-    throw new LiteblobError(
-      "INVALID",
-      "Type the blob name exactly to confirm deletion",
-    );
+    throw new LiteblobError("INVALID", "Deletion was not confirmed");
   }
   await new AdminSession(c.env).deleteBlob(name);
   return c.redirect("/admin", 303);
 });
+
 consoleRoutes.post("/machines", async (c) => {
   const { machine, token } = await new AdminSession(c.env).addMachine(
     await formField(c.req.raw, "label"),
@@ -175,10 +251,27 @@ consoleRoutes.post("/machines", async (c) => {
   return c.html(
     page(
       "Machine added",
-      `<section><h2>Machine added: ${escapeHtml(machine.label)}</h2><p class="warning">Copy this now, it will not be shown again.</p><dl><dt>Machine token</dt><dd><code class="secret">${escapeHtml(token)}</code></dd><dt>Install command</dt><dd><code class="secret">${escapeHtml(command)}</code></dd></dl><p class="muted">This command contains a secret. Keep it out of shell history: use a leading space with <code>HISTCONTROL=ignorespace</code> or <code>ignoreboth</code>, or delete the history line.</p><p>Run this on the machine you are adding to connect Claude Code and Codex.</p><a class="back" href="/admin">Back to admin</a></section>`,
+      hostOf(c.req.url),
+      `<h1>Machine added</h1><p>Run this on <strong>${escapeHtml(machine.label)}</strong> to connect Claude Code and Codex. Copy it now, it will not be shown again.</p><pre class="command">${escapeHtml(command)}</pre><p class="note">It contains a secret. Start the line with a space to keep it out of shell history (needs <code>HISTCONTROL=ignorespace</code>).</p><div class="actions"><a class="button" href="/admin">Done</a></div>`,
     ),
   );
 });
+
+consoleRoutes.get("/machines/:id/revoke", async (c) => {
+  const id = c.req.param("id");
+  const machine = (await new AdminSession(c.env).listMachines()).find(
+    (candidate) => candidate.id === id,
+  );
+  if (!machine) throw new LiteblobError("NOT_FOUND", "Machine not found");
+  return c.html(
+    page(
+      `Revoke ${machine.label}`,
+      hostOf(c.req.url),
+      `<h1>Revoke ${escapeHtml(machine.label)}?</h1><p>Agents on this machine lose access immediately. You can add it again later with a new command.</p><form class="actions" method="post" action="/admin/machines/${escapeHtml(machine.id)}/revoke"><button class="danger" type="submit">Revoke machine</button><a class="button quiet" href="/admin">Cancel</a></form>`,
+    ),
+  );
+});
+
 consoleRoutes.post("/machines/:id/revoke", async (c) => {
   await new AdminSession(c.env).revokeMachine(c.req.param("id"));
   return c.redirect("/admin", 303);
