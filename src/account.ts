@@ -2,23 +2,26 @@ import { DurableObject } from "cloudflare:workers";
 import {
   type Authorization,
   type BlobRecord,
+  type Connection,
   checkBlobName,
   fail,
   LIMITS,
-  type Machine,
   ok,
   parseToken,
   type Result,
 } from "./contracts";
 
 type BlobRow = { name: string; uid: string; created_at: string };
-type MachineRow = {
+type ConnectionRow = {
   id: string;
   label: string;
+  blob: string;
   created_at: string;
   last_used_at: string | null;
 };
-const MACHINE_COLUMNS = "id, label, created_at, last_used_at";
+// Each connection is a token scoped to exactly one blob.
+const CONNECTION_COLUMNS =
+  "connections.id, connections.label, blobs.name AS blob, connections.created_at, connections.last_used_at";
 const encoder = new TextEncoder();
 const hex = (bytes: Uint8Array): string =>
   Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -30,7 +33,8 @@ async function tokenHash(token: string): Promise<string> {
   );
 }
 
-// Single instance (idFromName("account")). Stores only SHA-256 of tokens.
+// Single instance (idFromName("account")). Holds the blob registry and
+// blob-scoped connection tokens. Stores only SHA-256 of tokens.
 export class Account extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -55,58 +59,70 @@ export class Account extends DurableObject<Env> {
           );
           sql.exec("INSERT INTO schema_migrations (version) VALUES (1)");
         }
+        if (version < 2) {
+          // Tokens became blob-scoped connections. Unscoped machine tokens
+          // from version 1 cannot be mapped to a blob, so they are dropped.
+          sql.exec("DROP TABLE machines");
+          sql.exec(
+            "CREATE TABLE connections (id TEXT PRIMARY KEY, blob_uid TEXT NOT NULL, label TEXT NOT NULL, token_hash TEXT NOT NULL, created_at TEXT NOT NULL, last_used_at TEXT)",
+          );
+          sql.exec(
+            "CREATE INDEX connections_by_blob ON connections (blob_uid)",
+          );
+          sql.exec("INSERT INTO schema_migrations (version) VALUES (2)");
+        }
       });
     });
   }
 
-  async authorize(
-    token: string,
-    blobName: string | null,
-  ): Promise<Result<Authorization>> {
+  /** Verifies a connection token and resolves the one blob it is scoped to. */
+  async authorize(token: string): Promise<Result<Authorization>> {
     const parsed = parseToken(token);
-    if (!parsed)
-      return fail("UNAUTHORIZED", "A valid machine token is required");
+    if (!parsed) return fail("UNAUTHORIZED", "A valid token is required");
     // Hash before reading the row so revocation cannot race an asynchronous digest.
     const hash = await tokenHash(token);
     return this.ctx.storage.transactionSync(() => {
-      const machine = this.ctx.storage.sql
-        .exec<MachineRow & { token_hash: string }>(
-          `SELECT ${MACHINE_COLUMNS}, token_hash FROM machines WHERE id = ?`,
+      const row = this.ctx.storage.sql
+        .exec<{
+          id: string;
+          label: string;
+          token_hash: string;
+          last_used_at: string | null;
+          name: string;
+          uid: string;
+          created_at: string;
+        }>(
+          `SELECT connections.id, connections.label, connections.token_hash, connections.last_used_at,
+             blobs.name, blobs.uid, blobs.created_at
+           FROM connections JOIN blobs ON blobs.uid = connections.blob_uid
+           WHERE connections.id = ?`,
           parsed.id,
         )
         .toArray()[0];
       if (
-        !machine ||
+        !row ||
         !crypto.subtle.timingSafeEqual(
           encoder.encode(hash),
-          encoder.encode(machine.token_hash),
+          encoder.encode(row.token_hash),
         )
       ) {
-        return fail("UNAUTHORIZED", "A valid machine token is required");
+        return fail("UNAUTHORIZED", "A valid token is required");
       }
       const now = Date.now();
       if (
-        machine.last_used_at === null ||
-        now - Date.parse(machine.last_used_at) > 60_000
+        row.last_used_at === null ||
+        now - Date.parse(row.last_used_at) > 60_000
       ) {
         this.ctx.storage.sql.exec(
-          "UPDATE machines SET last_used_at = ? WHERE id = ?",
+          "UPDATE connections SET last_used_at = ? WHERE id = ?",
           new Date(now).toISOString(),
-          machine.id,
+          row.id,
         );
       }
-      const blob =
-        blobName === null
-          ? null
-          : this.ctx.storage.sql
-              .exec<BlobRow>(
-                "SELECT name, uid, created_at FROM blobs WHERE name = ?",
-                blobName,
-              )
-              .toArray()[0];
-      if (blob === undefined)
-        return fail("NOT_FOUND", `Blob '${blobName}' not found`);
-      return ok({ machine: { id: machine.id, label: machine.label }, blob });
+      return ok({
+        connection: { id: row.id, label: row.label },
+        blob: { name: row.name, uid: row.uid, created_at: row.created_at },
+      });
     });
   }
 
@@ -142,6 +158,7 @@ export class Account extends DurableObject<Env> {
     });
   }
 
+  /** Removes the blob and every connection to it; the caller destroys the BlobStore. */
   deleteBlob(name: string): Result<BlobRecord> {
     return this.ctx.storage.transactionSync(() => {
       const row = this.ctx.storage.sql
@@ -150,21 +167,29 @@ export class Account extends DurableObject<Env> {
           name,
         )
         .toArray()[0];
-      return row ? ok(row) : fail("NOT_FOUND", `Blob '${name}' not found`);
+      if (!row) return fail("NOT_FOUND", `Blob '${name}' not found`);
+      this.ctx.storage.sql.exec(
+        "DELETE FROM connections WHERE blob_uid = ?",
+        row.uid,
+      );
+      return ok(row);
     });
   }
 
-  listMachines(): Machine[] {
+  listConnections(): Connection[] {
     return this.ctx.storage.sql
-      .exec<MachineRow>(
-        `SELECT ${MACHINE_COLUMNS} FROM machines ORDER BY created_at, id`,
+      .exec<ConnectionRow>(
+        `SELECT ${CONNECTION_COLUMNS} FROM connections JOIN blobs ON blobs.uid = connections.blob_uid
+         ORDER BY blobs.name, connections.created_at, connections.id`,
       )
       .toArray();
   }
 
-  async addMachine(
+  /** Returns the full token exactly once. Format: lb_<16 hex id>_<43 base64url secret>. */
+  async addConnection(
+    blobName: string,
     label: string,
-  ): Promise<Result<{ machine: Machine; token: string }>> {
+  ): Promise<Result<{ connection: Connection; token: string }>> {
     const trimmed = label.trim();
     if (trimmed.length === 0 || trimmed.length > LIMITS.labelMax) {
       return fail("INVALID", `Labels are 1-${LIMITS.labelMax} characters`);
@@ -178,33 +203,45 @@ export class Account extends DurableObject<Env> {
       .replace(/=+$/, "");
     const token = `lb_${id}_${secret}`;
     const hash = await tokenHash(token);
-    const machine: Machine = {
-      id,
-      label: trimmed,
-      created_at: new Date().toISOString(),
-      last_used_at: null,
-    };
-    this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.sql.exec(
-        "INSERT INTO machines (id, label, token_hash, created_at, last_used_at) VALUES (?, ?, ?, ?, NULL)",
+    return this.ctx.storage.transactionSync(() => {
+      const blob = this.ctx.storage.sql
+        .exec<BlobRow>(
+          "SELECT name, uid, created_at FROM blobs WHERE name = ?",
+          blobName,
+        )
+        .toArray()[0];
+      if (!blob) return fail("NOT_FOUND", `Blob '${blobName}' not found`);
+      const connection: Connection = {
         id,
+        label: trimmed,
+        blob: blob.name,
+        created_at: new Date().toISOString(),
+        last_used_at: null,
+      };
+      this.ctx.storage.sql.exec(
+        "INSERT INTO connections (id, blob_uid, label, token_hash, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, NULL)",
+        id,
+        blob.uid,
         trimmed,
         hash,
-        machine.created_at,
+        connection.created_at,
       );
+      return ok({ connection, token });
     });
-    return ok({ machine, token });
   }
 
-  revokeMachine(id: string): Result<Machine> {
+  revokeConnection(id: string): Result<Connection> {
     return this.ctx.storage.transactionSync(() => {
-      const machine = this.ctx.storage.sql
-        .exec<MachineRow>(
-          `DELETE FROM machines WHERE id = ? RETURNING ${MACHINE_COLUMNS}`,
+      const connection = this.ctx.storage.sql
+        .exec<ConnectionRow>(
+          `SELECT ${CONNECTION_COLUMNS} FROM connections JOIN blobs ON blobs.uid = connections.blob_uid
+           WHERE connections.id = ?`,
           id,
         )
         .toArray()[0];
-      return machine ? ok(machine) : fail("NOT_FOUND", "Machine not found");
+      if (!connection) return fail("NOT_FOUND", "Connection not found");
+      this.ctx.storage.sql.exec("DELETE FROM connections WHERE id = ?", id);
+      return ok(connection);
     });
   }
 }

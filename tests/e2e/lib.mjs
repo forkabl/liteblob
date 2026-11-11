@@ -51,20 +51,20 @@ export function context({ url, adminSecret }) {
       return name;
     },
 
-    /** Adds a machine and returns { id, token, install_command }. */
-    async addMachine(label = unique("machine")) {
-      const response = await admin("/v1/admin/machines", {
+    /** Connects a blob and returns { id, token, install_command }. The token only works for that blob. */
+    async connect(blob, label = unique("connection")) {
+      const response = await admin(`/v1/admin/blobs/${blob}/connections`, {
         method: "POST",
         json: { label },
       });
       assert.equal(
         response.status,
         201,
-        `add machine: ${await response.clone().text()}`,
+        `connect blob: ${await response.clone().text()}`,
       );
       const body = await response.json();
       return {
-        id: body.machine.id,
+        id: body.connection.id,
         token: body.token,
         install_command: body.install_command,
       };

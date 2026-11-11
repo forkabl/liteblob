@@ -1,6 +1,6 @@
 # Liteblob
 
-Shared storage for your agents. Deploy it once to your own Cloudflare account, add each machine with one command, and every Claude Code or Codex session on those machines can read, write, and search your blobs over MCP.
+Shared storage for your agents. Deploy it once to your own Cloudflare account, connect each machine to a blob with one command, and every Claude Code or Codex session on that machine can read, write, and search the blob over MCP.
 
 A **blob** is a named set of text entries addressed by path, like `notes/plan.md` or `skills/review/SKILL.md`. Each blob is its own Durable Object.
 
@@ -18,21 +18,21 @@ npx wrangler secret put ADMIN_SECRET
 npm run deploy
 ```
 
-## Add a machine
+## Connect a machine to a blob
 
 1. Open `https://<your-worker>/admin` and sign in with any user name and your `ADMIN_SECRET`.
-2. Create a blob, then click **Add machine**.
+2. Create a blob, then click **Connect** on it and name the machine.
 3. Run the command it shows on that machine:
 
    ```sh
    curl -fsSL https://<your-worker>/install.sh | sh -s -- lb_<id>_<secret>
    ```
 
-The script registers the `liteblob` MCP server in Claude Code and Codex. Start a new session and ask it to list your blobs.
+The script adds an MCP server named `liteblob-<blob>` to Claude Code and Codex. Its token only works for that blob, so agents never have to pick where to save. Connect another blob to add a second server next to it. Start a new session and ask it what is in the blob.
 
 ## Use
 
-Agents get seven MCP tools: `list_blobs`, `list_entries`, `read_entry`, `write_entry`, `append_entry`, `delete_entry`, and `search`.
+Agents get six MCP tools for the connected blob: `list_entries`, `read_entry`, `write_entry`, `append_entry`, `delete_entry`, and `search`.
 
 - Overwriting an entry needs the `version` you last read (`0` to create). If someone else changed it first, the write fails with `CONFLICT` instead of losing their work.
 - `append_entry` never conflicts, so many agents can log to the same entry.

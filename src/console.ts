@@ -41,6 +41,7 @@ section+section{margin-top:40px}
 h1{margin:0 0 8px;font-size:20px;font-weight:500;letter-spacing:-.02em}
 h2{margin:0 0 12px;color:var(--muted);font:500 11px var(--mono);letter-spacing:.14em;text-transform:uppercase}
 p{margin:0;color:var(--text)}
+h1,p{overflow-wrap:anywhere}
 .add{display:flex;margin-bottom:12px}
 input{flex:1;min-width:0;height:36px;margin:0;padding:0 10px;border:1px solid var(--line);border-radius:0;background:#fff;color:var(--fg);font:inherit}
 input::placeholder{color:#a1a1aa}
@@ -57,16 +58,20 @@ li{display:flex;align-items:center;gap:16px;min-height:44px;padding:8px 0;border
 .name{min-width:0;overflow-wrap:anywhere}
 .blob{font:13px var(--mono)}
 h1 .blob{font-family:var(--mono);font-size:.9em;letter-spacing:0}
-.meta{margin-left:auto;color:var(--muted);font-size:13px;white-space:nowrap}
-.meta code{font:12px var(--mono)}
-.remove{color:var(--muted);font-size:13px;text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:3px}
+.meta{min-width:0;margin-left:auto;color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+.meta code{font:12px var(--mono);white-space:nowrap}
+.links{display:flex;gap:14px}
+.link,.remove{font-size:13px;text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:3px}
+.link:hover{text-decoration-color:currentColor}
+.remove{color:var(--muted)}
 .remove:hover{color:var(--danger);text-decoration-color:currentColor}
 .empty{color:var(--muted)}
 .actions{display:flex;gap:8px;margin-top:20px}
+.spaced{margin-top:16px}
 .command{margin:16px 0 0;padding:12px 14px;border:1px solid var(--line);background:var(--soft);font:13px/1.6 var(--mono);white-space:pre-wrap;word-break:break-all;user-select:all}
 .note{margin-top:8px;color:var(--muted);font-size:13px}
 .note code{font:12px var(--mono)}
-@media(max-width:560px){.bar{padding:0 16px}main{padding:24px 16px 48px}li{flex-wrap:wrap;gap:4px 12px}.meta{margin-left:0;order:3;flex-basis:100%}.remove{margin-left:auto}}
+@media(max-width:560px){.bar{padding:0 16px}main{padding:24px 16px 48px}li{flex-wrap:wrap;gap:4px 12px}.meta{margin-left:0;order:3;flex-basis:100%}.links,.meta+.remove{margin-left:auto}}
 `;
 
 function page(title: string, host: string, content: string): string {
@@ -182,33 +187,59 @@ consoleRoutes.onError((error, c) => {
   );
 });
 
+const connectionCount = (count: number): string =>
+  `${count} ${count === 1 ? "connection" : "connections"}`;
+
+function commandPage(
+  url: string,
+  label: string,
+  blob: string,
+  token: string,
+): string {
+  const command = `curl -fsSL ${new URL(url).origin}/install.sh | sh -s -- ${token}`;
+  return page(
+    `Connected ${blob}`,
+    hostOf(url),
+    `<h1>Connect <span class="blob">${escapeHtml(blob)}</span></h1><p>Run this on <strong>${escapeHtml(label)}</strong>. It adds a <code class="blob">liteblob-${escapeHtml(blob)}</code> MCP server to Claude Code and Codex with access to this blob only. Copy it now, it will not be shown again.</p><pre class="command">${escapeHtml(command)}</pre><p class="note">It contains a secret. Start the line with a space to keep it out of shell history (needs <code>HISTCONTROL=ignorespace</code>).</p><div class="actions"><a class="button" href="/admin">Done</a></div>`,
+  );
+}
+
+async function findBlob(env: Env, name: string) {
+  const blob = (await new AdminSession(env).listBlobs()).find(
+    (candidate) => candidate.name === name,
+  );
+  if (!blob) throw new LiteblobError("NOT_FOUND", `Blob '${name}' not found`);
+  return blob;
+}
+
 consoleRoutes.get("/", async (c) => {
   const session = new AdminSession(c.env);
-  const [blobs, machines] = await Promise.all([
+  const [blobs, connections] = await Promise.all([
     session.listBlobs(),
-    session.listMachines(),
+    session.listConnections(),
   ]);
   const blobRows =
     blobs
       .map((blob) => {
         const name = escapeHtml(blob.name);
-        return `<li><span class="name blob">${name}</span><span class="meta">${entries(blob.entries)} · ${size(blob.bytes)}</span><a class="remove" href="/admin/blobs/${name}/delete" aria-label="Delete ${name}">Delete</a></li>`;
+        return `<li><span class="name blob">${name}</span><span class="meta">${entries(blob.entries)} · ${size(blob.bytes)} · ${connectionCount(blob.connections)}</span><span class="links"><a class="link" href="/admin/blobs/${name}/connect" aria-label="Connect ${name}">Connect</a><a class="remove" href="/admin/blobs/${name}/delete" aria-label="Delete ${name}">Delete</a></span></li>`;
       })
       .join("") || '<li class="empty">No blobs yet.</li>';
-  const machineRows =
-    machines
-      .map((machine) => {
-        const label = escapeHtml(machine.label);
-        const id = escapeHtml(machine.id);
-        return `<li><span class="name">${label}</span><span class="meta"><code>${id}</code> · ${ago(machine.last_used_at)}</span><a class="remove" href="/admin/machines/${id}/revoke" aria-label="Revoke ${label}">Revoke</a></li>`;
+  const connectionRows =
+    connections
+      .map((connection) => {
+        const label = escapeHtml(connection.label);
+        const id = escapeHtml(connection.id);
+        return `<li><span class="name">${label}</span><span class="meta"><span class="blob">${escapeHtml(connection.blob)}</span> · <code>${id}</code> · ${ago(connection.last_used_at)}</span><a class="remove" href="/admin/connections/${id}/revoke" aria-label="Revoke ${label}">Revoke</a></li>`;
       })
-      .join("") || '<li class="empty">No machines yet.</li>';
+      .join("") ||
+    '<li class="empty">No connections yet. Use Connect on a blob.</li>';
   return c.html(
     page(
       "Admin",
       hostOf(c.req.url),
       `<section aria-labelledby="blobs"><h2 id="blobs">Blobs</h2><form class="add" method="post" action="/admin/blobs"><input name="name" aria-label="New blob name" placeholder="new-blob-name" pattern="[a-z0-9][a-z0-9-]{0,62}" maxlength="63" autocomplete="off" required><button type="submit">Create</button></form><ul>${blobRows}</ul></section>
-<section aria-labelledby="machines"><h2 id="machines">Machines</h2><form class="add" method="post" action="/admin/machines"><input name="label" aria-label="New machine label" placeholder="Machine label, e.g. macbook" maxlength="64" autocomplete="off" required><button type="submit">Add</button></form><ul>${machineRows}</ul></section>`,
+<section aria-labelledby="connections"><h2 id="connections">Connections</h2><ul>${connectionRows}</ul></section>`,
     ),
   );
 });
@@ -218,18 +249,40 @@ consoleRoutes.post("/blobs", async (c) => {
   return c.redirect("/admin", 303);
 });
 
-consoleRoutes.get("/blobs/:blob/delete", async (c) => {
-  const name = c.req.param("blob");
-  const blob = (await new AdminSession(c.env).listBlobs()).find(
-    (candidate) => candidate.name === name,
+consoleRoutes.get("/blobs/:blob/connect", async (c) => {
+  const blob = await findBlob(c.env, c.req.param("blob"));
+  const name = escapeHtml(blob.name);
+  return c.html(
+    page(
+      `Connect ${blob.name}`,
+      hostOf(c.req.url),
+      `<h1>Connect <span class="blob">${name}</span></h1><p>Name the machine you will run the command on. The command only grants access to this blob.</p><form class="add spaced" method="post" action="/admin/blobs/${name}/connections"><input name="label" aria-label="Machine label" placeholder="Machine label, e.g. macbook" maxlength="64" autocomplete="off" required autofocus><button type="submit">Create command</button></form><div class="actions"><a class="button quiet" href="/admin">Cancel</a></div>`,
+    ),
   );
-  if (!blob) throw new LiteblobError("NOT_FOUND", `Blob '${name}' not found`);
+});
+
+consoleRoutes.post("/blobs/:blob/connections", async (c) => {
+  const { connection, token } = await new AdminSession(c.env).addConnection(
+    c.req.param("blob"),
+    await formField(c.req.raw, "label"),
+  );
+  return c.html(
+    commandPage(c.req.url, connection.label, connection.blob, token),
+  );
+});
+
+consoleRoutes.get("/blobs/:blob/delete", async (c) => {
+  const blob = await findBlob(c.env, c.req.param("blob"));
   const escaped = escapeHtml(blob.name);
+  const revokes =
+    blob.connections === 0
+      ? ""
+      : ` and revokes ${connectionCount(blob.connections)}`;
   return c.html(
     page(
       `Delete ${blob.name}`,
       hostOf(c.req.url),
-      `<h1>Delete <span class="blob">${escaped}</span>?</h1><p>This permanently removes ${entries(blob.entries)} (${size(blob.bytes)}). It cannot be undone.</p><form class="actions" method="post" action="/admin/blobs/${escaped}/delete"><input type="hidden" name="confirmation" value="${escaped}"><button class="danger" type="submit">Delete blob</button><a class="button quiet" href="/admin">Cancel</a></form>`,
+      `<h1>Delete <span class="blob">${escaped}</span>?</h1><p>This permanently removes ${entries(blob.entries)} (${size(blob.bytes)})${revokes}. It cannot be undone.</p><form class="actions" method="post" action="/admin/blobs/${escaped}/delete"><input type="hidden" name="confirmation" value="${escaped}"><button class="danger" type="submit">Delete blob</button><a class="button quiet" href="/admin">Cancel</a></form>`,
     ),
   );
 });
@@ -243,36 +296,22 @@ consoleRoutes.post("/blobs/:blob/delete", async (c) => {
   return c.redirect("/admin", 303);
 });
 
-consoleRoutes.post("/machines", async (c) => {
-  const { machine, token } = await new AdminSession(c.env).addMachine(
-    await formField(c.req.raw, "label"),
-  );
-  const command = `curl -fsSL ${new URL(c.req.url).origin}/install.sh | sh -s -- ${token}`;
-  return c.html(
-    page(
-      "Machine added",
-      hostOf(c.req.url),
-      `<h1>Machine added</h1><p>Run this on <strong>${escapeHtml(machine.label)}</strong> to connect Claude Code and Codex. Copy it now, it will not be shown again.</p><pre class="command">${escapeHtml(command)}</pre><p class="note">It contains a secret. Start the line with a space to keep it out of shell history (needs <code>HISTCONTROL=ignorespace</code>).</p><div class="actions"><a class="button" href="/admin">Done</a></div>`,
-    ),
-  );
-});
-
-consoleRoutes.get("/machines/:id/revoke", async (c) => {
+consoleRoutes.get("/connections/:id/revoke", async (c) => {
   const id = c.req.param("id");
-  const machine = (await new AdminSession(c.env).listMachines()).find(
+  const connection = (await new AdminSession(c.env).listConnections()).find(
     (candidate) => candidate.id === id,
   );
-  if (!machine) throw new LiteblobError("NOT_FOUND", "Machine not found");
+  if (!connection) throw new LiteblobError("NOT_FOUND", "Connection not found");
   return c.html(
     page(
-      `Revoke ${machine.label}`,
+      `Revoke ${connection.label}`,
       hostOf(c.req.url),
-      `<h1>Revoke ${escapeHtml(machine.label)}?</h1><p>Agents on this machine lose access immediately. You can add it again later with a new command.</p><form class="actions" method="post" action="/admin/machines/${escapeHtml(machine.id)}/revoke"><button class="danger" type="submit">Revoke machine</button><a class="button quiet" href="/admin">Cancel</a></form>`,
+      `<h1>Revoke ${escapeHtml(connection.label)}?</h1><p>Agents using this connection lose access to <span class="blob">${escapeHtml(connection.blob)}</span> immediately. You can connect again later with a new command.</p><form class="actions" method="post" action="/admin/connections/${escapeHtml(connection.id)}/revoke"><button class="danger" type="submit">Revoke connection</button><a class="button quiet" href="/admin">Cancel</a></form>`,
     ),
   );
 });
 
-consoleRoutes.post("/machines/:id/revoke", async (c) => {
-  await new AdminSession(c.env).revokeMachine(c.req.param("id"));
+consoleRoutes.post("/connections/:id/revoke", async (c) => {
+  await new AdminSession(c.env).revokeConnection(c.req.param("id"));
   return c.redirect("/admin", 303);
 });

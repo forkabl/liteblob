@@ -80,7 +80,7 @@ export interface EntrySummary {
   path: string;
   version: number;
   size: number; // UTF-8 bytes
-  updated_by: string; // machine id, informational only
+  updated_by: string; // connection id, informational only
   updated_at: string; // ISO 8601
 }
 
@@ -122,16 +122,18 @@ export interface BlobRecord {
   created_at: string;
 }
 
-export interface Machine {
+/** A token scoped to exactly one blob, usually one per machine. */
+export interface Connection {
   id: string; // 16 hex characters, also the token's public part
   label: string;
+  blob: string; // blob name
   created_at: string;
   last_used_at: string | null;
 }
 
 export interface Authorization {
-  machine: { id: string; label: string };
-  blob: BlobRecord | null; // set when a blob name was requested
+  connection: { id: string; label: string };
+  blob: BlobRecord;
 }
 
 // Validation

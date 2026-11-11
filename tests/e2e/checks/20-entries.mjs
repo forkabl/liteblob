@@ -2,10 +2,6 @@ import { readFile } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import { createRequire } from "node:module";
-import {
-  Client,
-  StreamableHTTPClientTransport,
-} from "@modelcontextprotocol/client";
 import { assert, context, unique } from "../lib.mjs";
 
 const MAX_BYTES = 1024 * 1024;
@@ -143,9 +139,9 @@ async function directWorker() {
 
 async function setup(ctx) {
   const blob = await ctx.createBlob("entries");
-  const machine = await ctx.addMachine();
+  const connection = await ctx.connect(blob);
   const request = (path, options = {}) =>
-    ctx.request(path, { ...options, token: machine.token });
+    ctx.request(path, { ...options, token: connection.token });
   const write = (path, body, version = 0) =>
     request(entryUrl(blob, path), {
       method: "PUT",
@@ -155,7 +151,7 @@ async function setup(ctx) {
           ? { "If-None-Match": "*" }
           : { "If-Match": `"${version}"` },
     });
-  return { blob, machine, request, write };
+  return { blob, connection, request, write };
 }
 
 async function expectJson(response, status = 200) {
@@ -175,7 +171,7 @@ export const checks = [
   {
     name: "entries: create, read, replace and delete with HTTP validators",
     async run(ctx) {
-      const { blob, machine, request, write } = await setup(ctx);
+      const { blob, connection, request, write } = await setup(ctx);
       const path = "notes/plan.md";
       const url = entryUrl(blob, path);
       const created = await write(path, "first plan");
@@ -186,7 +182,7 @@ export const checks = [
         path,
         version: 1,
         size: 10,
-        updated_by: machine.id,
+        updated_by: connection.id,
         updated_at: entry.updated_at,
       });
       assert.ok(Number.isFinite(Date.parse(entry.updated_at)));
@@ -356,13 +352,13 @@ export const checks = [
   {
     name: "entries: append creates entries and preserves exact UTF-8 text",
     async run(ctx) {
-      const { blob, machine, request } = await setup(ctx);
+      const { blob, connection, request } = await setup(ctx);
       const url = entryUrl(blob, "progress/log.txt");
       const first = await request(url, { method: "POST", body: "\uFEFFhéllo" });
       assert.equal(first.headers.get("etag"), '"1"');
       const created = await expectJson(first);
       assert.equal(created.size, Buffer.byteLength("\uFEFFhéllo"));
-      assert.equal(created.updated_by, machine.id);
+      assert.equal(created.updated_by, connection.id);
       const second = await request(url, { method: "POST", body: "世界\n" });
       assert.equal(second.headers.get("etag"), '"2"');
       const updated = await expectJson(second);
@@ -447,42 +443,23 @@ export const checks = [
     },
   },
   {
-    name: "entries: MCP rejects cursors that do not decode to valid paths",
+    name: "entries: pagination rejects cursors that do not decode to valid paths",
     async run(ctx) {
-      const { blob, machine, write } = await setup(ctx);
+      const { blob, request, write } = await setup(ctx);
       await expectJson(await write("cursor.txt", "content"), 201);
-      const client = new Client(
-        { name: "entries-cursor-e2e", version: "0.0.0" },
-        { versionNegotiation: { mode: { pin: "2026-07-28" } } },
-      );
-      await client.connect(
-        new StreamableHTTPClientTransport(new URL(`${ctx.url}/mcp`), {
-          requestInit: {
-            headers: { Authorization: `Bearer ${machine.token}` },
-          },
-        }),
-      );
-      try {
-        for (const cursor of [
-          "%%%",
-          "",
-          btoa("../invalid"),
-          btoa("a".repeat(513)),
-          btoa("a b"),
-        ]) {
-          const result = await client.callTool({
-            name: "list_entries",
-            arguments: { blob, cursor },
-          });
-          assert.equal(
-            result.isError,
-            true,
-            `cursor ${JSON.stringify(cursor)} must fail`,
-          );
-          assert.equal(result.structuredContent?.error?.code, "INVALID");
-        }
-      } finally {
-        await client.close();
+      for (const cursor of [
+        "%%%",
+        "",
+        btoa("../invalid"),
+        btoa("a".repeat(513)),
+        btoa("a b"),
+      ]) {
+        const query = new URLSearchParams({ cursor });
+        await ctx.expectProblem(
+          await request(`/v1/blobs/${blob}/entries?${query}`),
+          400,
+          "INVALID",
+        );
       }
     },
   },
@@ -608,36 +585,179 @@ export const checks = [
     },
   },
   {
-    name: "entries: search across blobs and respect global result limits",
+    name: "entries: blob listing and search cover only the connection's blob",
     async run(ctx) {
-      const { blob, request, write } = await setup(ctx);
-      const second = await ctx.createBlob("entries");
-      const term = unique("crossblob").replaceAll("-", "");
-      await expectJson(await write("first.txt", term), 201);
+      const first = await setup(ctx);
+      const second = await setup(ctx);
+      const term = unique("scopedsearch").replaceAll("-", "");
+      await expectJson(await first.write("first.txt", term), 201);
+      await expectJson(await first.write("another.txt", term), 201);
+      await expectJson(await second.write("second.txt", term), 201);
+      for (const own of [first, second]) {
+        const result = await expectJson(await own.request("/v1/blobs"));
+        assert.equal(result.blobs.length, 1);
+        assert.deepEqual(Object.keys(result.blobs[0]).sort(), [
+          "created_at",
+          "name",
+        ]);
+        assert.equal(result.blobs[0].name, own.blob);
+        assert.ok(Number.isFinite(Date.parse(result.blobs[0].created_at)));
+        const hits = await search(own.request, "/v1/search", term);
+        const expectedPaths =
+          own === first ? ["another.txt", "first.txt"] : ["second.txt"];
+        assert.deepEqual(hits.map((hit) => hit.path).sort(), expectedPaths);
+        assert.ok(hits.every((hit) => hit.blob === own.blob));
+        assert.deepEqual(
+          hits,
+          await search(own.request, `/v1/blobs/${own.blob}/search`, term),
+        );
+      }
+      for (const path of ["/v1/search", `/v1/blobs/${first.blob}/search`]) {
+        const limited = await expectJson(
+          await first.request(`${path}?q=${term}&limit=1`),
+        );
+        assert.equal(limited.hits.length, 1);
+        assert.equal(limited.hits[0].blob, first.blob);
+      }
+      for (const query of ['"', "-", "*", "AND", "("]) {
+        assert.ok(
+          Array.isArray(await search(first.request, "/v1/search", query)),
+        );
+      }
+    },
+  },
+  {
+    name: "entries: connections cannot access another existing blob on any route",
+    async run(ctx) {
+      const first = await setup(ctx);
+      const second = await setup(ctx);
+      const content = unique("protectedcontent");
+      await expectJson(await second.write("protected.txt", content), 201);
+      const listUrl = `/v1/blobs/${second.blob}/entries`;
+      const before = await expectJson(await second.request(listUrl));
+      const read = await second.request(entryUrl(second.blob, "protected.txt"));
+      assert.equal(read.status, 200);
+      assert.equal(await read.text(), content);
+      for (const [path, options] of [
+        [listUrl, {}],
+        [entryUrl(second.blob, "protected.txt"), {}],
+        [
+          entryUrl(second.blob, "created.txt"),
+          {
+            method: "PUT",
+            body: "forbidden create",
+            headers: { "If-None-Match": "*" },
+          },
+        ],
+        [
+          entryUrl(second.blob, "protected.txt"),
+          {
+            method: "PUT",
+            body: "forbidden overwrite",
+            headers: { "If-Match": '"1"' },
+          },
+        ],
+        [
+          entryUrl(second.blob, "protected.txt"),
+          { method: "POST", body: "forbidden append" },
+        ],
+        [
+          entryUrl(second.blob, "protected.txt"),
+          { method: "DELETE", headers: { "If-Match": '"1"' } },
+        ],
+        [
+          `/v1/blobs/${second.blob}/search?q=${encodeURIComponent(content)}`,
+          {},
+        ],
+        [`/v1/blobs/${second.blob}/export`, {}],
+      ]) {
+        await ctx.expectProblem(
+          await first.request(path, options),
+          404,
+          "NOT_FOUND",
+        );
+      }
+      assert.deepEqual(await expectJson(await second.request(listUrl)), before);
+      const unchanged = await second.request(
+        entryUrl(second.blob, "protected.txt"),
+      );
+      assert.equal(unchanged.status, 200);
+      assert.equal(unchanged.headers.get("etag"), '"1"');
+      assert.equal(await unchanged.text(), content);
+      await ctx.expectProblem(
+        await second.request(entryUrl(second.blob, "created.txt")),
+        404,
+        "NOT_FOUND",
+      );
+      assert.deepEqual(await search(first.request, "/v1/search", content), []);
+      const exported = await second.request(`/v1/blobs/${second.blob}/export`);
+      assert.equal(exported.status, 200);
+      const entries = (await exported.text())
+        .trimEnd()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      assert.equal(entries.length, 1);
+      assert.equal(entries[0].path, "protected.txt");
+      assert.equal(entries[0].content, content);
+      assert.equal(entries[0].version, 1);
+    },
+  },
+  {
+    name: "entries: deleting a blob revokes its connections and preserves other connections",
+    async run(ctx) {
+      const first = await setup(ctx);
+      const second = await setup(ctx);
+      const additional = await ctx.connect(first.blob);
+      await expectJson(await first.write("old.txt", "first blob content"), 201);
       await expectJson(
-        await request(entryUrl(second, "second.txt"), {
-          method: "PUT",
-          body: term,
-          headers: { "If-None-Match": "*" },
-        }),
+        await second.write("keep.txt", "second blob content"),
         201,
       );
-      const hits = await search(request, "/v1/search", term);
+      assert.equal(
+        (await ctx.admin(`/v1/admin/blobs/${first.blob}`, { method: "DELETE" }))
+          .status,
+        204,
+      );
+      for (const connection of [first.connection, additional]) {
+        for (const path of [
+          "/v1/blobs",
+          "/v1/search?q=content",
+          entryUrl(first.blob, "old.txt"),
+          entryUrl(second.blob, "keep.txt"),
+        ]) {
+          await ctx.expectProblem(
+            await ctx.request(path, { token: connection.token }),
+            401,
+            "UNAUTHORIZED",
+          );
+        }
+      }
+      assert.equal(
+        await (await second.request(entryUrl(second.blob, "keep.txt"))).text(),
+        "second blob content",
+      );
       assert.deepEqual(
-        hits.map((hit) => hit.blob).sort(),
-        [blob, second].sort(),
+        (await expectJson(await second.request("/v1/blobs"))).blobs.map(
+          (record) => record.name,
+        ),
+        [second.blob],
       );
       assert.equal(
-        (await search(request, `/v1/blobs/${blob}/search`, term)).length,
-        1,
+        (await expectJson(await second.write("keep.txt", "still writable", 1)))
+          .version,
+        2,
       );
-      const limited = await expectJson(
-        await request(`/v1/search?q=${term}&limit=1`),
+      const listed = await expectJson(await ctx.admin("/v1/admin/connections"));
+      assert.ok(
+        listed.connections.some(
+          (connection) => connection.id === second.connection.id,
+        ),
       );
-      assert.equal(limited.hits.length, 1);
-      for (const query of ['"', "-", "*", "AND", "("]) {
-        assert.ok(Array.isArray(await search(request, "/v1/search", query)));
-      }
+      assert.ok(
+        !listed.connections.some((connection) =>
+          [first.connection.id, additional.id].includes(connection.id),
+        ),
+      );
     },
   },
   {
@@ -768,7 +888,7 @@ export const checks = [
   {
     name: "entries: byte limits reject oversized writes and append results atomically",
     async run(ctx) {
-      const { blob, machine, request, write } = await setup(ctx);
+      const { blob, connection, request, write } = await setup(ctx);
       await ctx.expectProblem(
         await write("large.txt", "a".repeat(MAX_BYTES + 1)),
         413,
@@ -807,7 +927,7 @@ export const checks = [
         {
           method: "PUT",
           headers: {
-            Authorization: `Bearer ${machine.token}`,
+            Authorization: `Bearer ${connection.token}`,
             "If-None-Match": "*",
           },
           body: stream,
@@ -855,7 +975,7 @@ export const checks = [
       const fixture = await directWorker();
       const ctx = fixture.ctx;
       try {
-        const { blob, machine, request, write } = await setup(ctx);
+        const { blob, connection, request, write } = await setup(ctx);
         for (const path of [
           "a/../x.md",
           "a/%2e%2e/x.md",
@@ -866,7 +986,7 @@ export const checks = [
           "a/%2e./x.md",
         ]) {
           await ctx.expectProblem(
-            await rawRequest(ctx, entryUrl(blob, path), machine.token),
+            await rawRequest(ctx, entryUrl(blob, path), connection.token),
             400,
             "INVALID",
           );
@@ -936,7 +1056,7 @@ export const checks = [
   {
     name: "entries: destroyed blob IDs reject requests that resolved before deletion",
     async run(ctx) {
-      const { blob, request, write } = await setup(ctx);
+      const { blob, write } = await setup(ctx);
       await expectJson(await write("old.txt", "old content"), 201);
       const storage = await localBlobStorage(ctx, blob);
       if (!storage) return;
@@ -952,6 +1072,9 @@ export const checks = [
         [name, uid, created_at],
       );
       try {
+        const connection = await ctx.connect(blob);
+        const request = (path, options = {}) =>
+          ctx.request(path, { ...options, token: connection.token });
         for (const [path, options] of [
           [entryUrl(blob, "old.txt"), {}],
           [
@@ -987,7 +1110,11 @@ export const checks = [
           [],
         );
       } finally {
-        await storage.accountQuery("DELETE FROM blobs WHERE name = ?", [blob]);
+        assert.equal(
+          (await ctx.admin(`/v1/admin/blobs/${blob}`, { method: "DELETE" }))
+            .status,
+          204,
+        );
       }
     },
   },
@@ -1007,8 +1134,8 @@ export const checks = [
       );
       await ctx.expectProblem(
         await request(entryUrl(blob, "old.txt")),
-        404,
-        "NOT_FOUND",
+        401,
+        "UNAUTHORIZED",
       );
       await expectJson(
         await ctx.admin("/v1/admin/blobs", {
@@ -1017,17 +1144,26 @@ export const checks = [
         }),
         201,
       );
+      const renewed = await ctx.connect(blob);
+      const renewedRequest = (path, options = {}) =>
+        ctx.request(path, { ...options, token: renewed.token });
+      await ctx.expectProblem(await request("/v1/blobs"), 401, "UNAUTHORIZED");
       assert.deepEqual(
-        await expectJson(await request(`/v1/blobs/${blob}/entries`)),
+        await expectJson(await renewedRequest(`/v1/blobs/${blob}/entries`)),
         { entries: [], cursor: null },
       );
       assert.equal(
-        (await search(request, `/v1/blobs/${blob}/search`, "oldsearchterm"))
-          .length,
+        (
+          await search(
+            renewedRequest,
+            `/v1/blobs/${blob}/search`,
+            "oldsearchterm",
+          )
+        ).length,
         0,
       );
       assert.equal(
-        await (await request(`/v1/blobs/${blob}/export`)).text(),
+        await (await renewedRequest(`/v1/blobs/${blob}/export`)).text(),
         "",
       );
       const after = await expectJson(await ctx.admin("/v1/admin/blobs"));
@@ -1035,7 +1171,16 @@ export const checks = [
       assert.equal(empty.entries, 0);
       assert.equal(empty.bytes, 0);
       assert.equal(
-        (await expectJson(await write("old.txt", "fresh"), 201)).version,
+        (
+          await expectJson(
+            await renewedRequest(entryUrl(blob, "old.txt"), {
+              method: "PUT",
+              body: "fresh",
+              headers: { "If-None-Match": "*" },
+            }),
+            201,
+          )
+        ).version,
         1,
       );
     },
