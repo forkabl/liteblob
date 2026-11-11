@@ -72,10 +72,12 @@ export class MachineSession {
     options: { prefix?: string; cursor?: string; limit?: number } = {},
   ): Promise<EntryPage> {
     const { stub } = await this.open(blob);
-    return stub.list(
-      options.prefix ?? "",
-      options.cursor ?? null,
-      clamp(options.limit, LIMITS.listDefault, LIMITS.listMax),
+    return unwrap(
+      await stub.list(
+        options.prefix ?? "",
+        options.cursor ?? null,
+        clamp(options.limit, LIMITS.listDefault, LIMITS.listMax),
+      ),
     );
   }
 
@@ -154,7 +156,7 @@ export class MachineSession {
     const { stub } = await this.open(blob);
     let cursor: string | null = null;
     do {
-      const page: ExportPage = await stub.exportPage(cursor, 100);
+      const page: ExportPage = unwrap(await stub.exportPage(cursor, 100));
       yield* page.entries;
       cursor = page.cursor;
     } while (cursor !== null);

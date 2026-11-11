@@ -1,6 +1,6 @@
 import { type Context, Hono } from "hono";
 import { machineSession } from "../auth";
-import { checkPath, LIMITS, LiteblobError, unwrap } from "../contracts";
+import { LIMITS, LiteblobError } from "../contracts";
 
 type EntryContext = Context<{ Bindings: Env }>;
 const encoder = new TextEncoder();
@@ -92,13 +92,6 @@ async function content(request: Request): Promise<string> {
 
 function listOptions(c: EntryContext) {
   const cursor = c.req.query("cursor");
-  if (cursor !== undefined) {
-    try {
-      unwrap(checkPath(atob(cursor)));
-    } catch {
-      throw new LiteblobError("INVALID", "Invalid pagination cursor");
-    }
-  }
   const prefix = c.req.query("prefix");
   const limit = c.req.query("limit");
   return {

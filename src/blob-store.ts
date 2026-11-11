@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import {
   type BlobStats,
   byteLength,
+  checkPath,
   type Entry,
   type EntryPage,
   type EntrySummary,
@@ -26,13 +27,15 @@ function summary(entry: EntrySummary): EntrySummary {
   return { path, version, size, updated_by, updated_at };
 }
 
-function after(cursor: string | null): string {
-  if (cursor === null) return "";
+function after(cursor: string | null): Result<string> {
+  if (cursor === null) return ok("");
   try {
-    return atob(cursor);
+    const path = checkPath(atob(cursor));
+    if (path.ok) return path;
   } catch {
-    return "";
+    // Both malformed base64 and invalid decoded paths are invalid cursors.
   }
+  return fail("INVALID", "Invalid pagination cursor");
 }
 
 function page<T extends { path: string }>(rows: T[], limit: number) {
@@ -77,18 +80,25 @@ export class BlobStore extends DurableObject<Env> {
     });
   }
 
-  list(prefix: string, cursor: string | null, limit: number): EntryPage {
+  list(
+    prefix: string,
+    cursor: string | null,
+    limit: number,
+  ): Result<EntryPage> {
+    const decoded = after(cursor);
+    if (!decoded.ok) return decoded;
+    const inclusive = prefix > decoded.value;
+    const start = inclusive ? prefix : decoded.value;
     const rows = this.ctx.storage.sql
       .exec<SummaryRow>(
         `SELECT ${SUMMARY_COLUMNS} FROM entries
-         WHERE path > ? AND substr(path, 1, ?) = ? ORDER BY path LIMIT ?`,
-        after(cursor),
-        prefix.length,
-        prefix,
+         WHERE path ${inclusive ? ">=" : ">"} ? AND path < ? ORDER BY path LIMIT ?`,
+        start,
+        `${prefix}~`,
         limit + 1,
       )
       .toArray();
-    return page(rows, limit);
+    return ok(page(rows, limit));
   }
 
   read(path: string): Result<Entry> {
@@ -168,10 +178,12 @@ export class BlobStore extends DurableObject<Env> {
     }
   }
 
-  exportPage(cursor: string | null, limit: number): ExportPage {
+  exportPage(cursor: string | null, limit: number): Result<ExportPage> {
+    const decoded = after(cursor);
+    if (!decoded.ok) return decoded;
     const rows = this.ctx.storage.sql.exec<EntryRow>(
       `SELECT ${ENTRY_COLUMNS} FROM entries WHERE path > ? ORDER BY path LIMIT ?`,
-      after(cursor),
+      decoded.value,
       limit + 1,
     );
     const entries: Entry[] = [];
@@ -183,12 +195,12 @@ export class BlobStore extends DurableObject<Env> {
         last &&
         (entries.length === limit || bytes + row.size > 4 * LIMITS.entryBytes)
       ) {
-        return { entries, cursor: btoa(last.path) };
+        return ok({ entries, cursor: btoa(last.path) });
       }
       entries.push(row);
       bytes += row.size;
     }
-    return { entries, cursor: null };
+    return ok({ entries, cursor: null });
   }
 
   stats(): BlobStats {
