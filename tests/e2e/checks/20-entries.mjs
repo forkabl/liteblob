@@ -1,10 +1,12 @@
+import { readFile } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
+import { createRequire } from "node:module";
 import {
   Client,
   StreamableHTTPClientTransport,
 } from "@modelcontextprotocol/client";
-import { assert, unique } from "../lib.mjs";
+import { assert, context, unique } from "../lib.mjs";
 
 const MAX_BYTES = 1024 * 1024;
 const entryUrl = (blob, path) => `/v1/blobs/${blob}/entries/${path}`;
@@ -88,6 +90,54 @@ async function localBlobStorage(ctx, blob) {
     record,
     accountQuery,
     query: (sql, params) => query(store, record.uid, sql, params),
+  };
+}
+
+async function directWorker() {
+  // Reuse Wrangler's pinned bundler and runtime without adding test dependencies.
+  const requireWrangler = createRequire(import.meta.resolve("wrangler"));
+  const { build } = requireWrangler("esbuild");
+  const { Miniflare, convertV4MiniflareOptions } = requireWrangler("miniflare");
+  const config = JSON.parse(
+    await readFile(new URL("../../../wrangler.jsonc", import.meta.url), "utf8"),
+  );
+  const bundle = await build({
+    entryPoints: [new URL("../../../src/index.ts", import.meta.url).pathname],
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "browser",
+    conditions: ["workerd", "worker", "browser"],
+    external: ["cloudflare:*", "node:*"],
+    target: "esnext",
+  });
+  const adminSecret = crypto.randomUUID();
+  const runtime = new Miniflare(
+    convertV4MiniflareOptions({
+      name: unique("direct-e2e"),
+      compatibilityDate: config.compatibility_date,
+      compatibilityFlags: config.compatibility_flags ?? [],
+      modules: [
+        {
+          type: "ESModule",
+          path: "direct-e2e.mjs",
+          contents: bundle.outputFiles[0].text,
+        },
+      ],
+      bindings: { ADMIN_SECRET: adminSecret },
+      durableObjects: {
+        ACCOUNT: { className: "Account", useSQLite: true },
+        BLOBS: { className: "BlobStore", useSQLite: true },
+      },
+      unsafeDirectSockets: [{ host: "127.0.0.1", port: 0 }],
+      unsafeRegisterWorker: false,
+      cf: false,
+    }),
+  );
+  const url = await runtime.unsafeGetDirectURL();
+  return {
+    ctx: context({ url: url.origin, adminSecret }),
+    stop: () => runtime.dispose(),
   };
 }
 
@@ -794,35 +844,42 @@ export const checks = [
   },
   {
     name: "entries: raw dot segments are rejected before URL normalization",
-    async run(ctx) {
-      const { blob, machine, request, write } = await setup(ctx);
-      for (const path of [
-        "a/../x.md",
-        "a/%2e%2e/x.md",
-        "a/./x.md",
-        "./x.md",
-        "a/%2E/x.md",
-        "a/.%2e/x.md",
-        "a/%2e./x.md",
-      ]) {
-        await ctx.expectProblem(
-          await rawRequest(ctx, entryUrl(blob, path), machine.token),
-          400,
-          "INVALID",
+    async run() {
+      // Wrangler's proxy normalizes paths; use workerd's direct HTTP socket.
+      const fixture = await directWorker();
+      const ctx = fixture.ctx;
+      try {
+        const { blob, machine, request, write } = await setup(ctx);
+        for (const path of [
+          "a/../x.md",
+          "a/%2e%2e/x.md",
+          "a/./x.md",
+          "./x.md",
+          "a/%2E/x.md",
+          "a/.%2e/x.md",
+          "a/%2e./x.md",
+        ]) {
+          await ctx.expectProblem(
+            await rawRequest(ctx, entryUrl(blob, path), machine.token),
+            400,
+            "INVALID",
+          );
+        }
+        assert.deepEqual(
+          await expectJson(await request(`/v1/blobs/${blob}/entries`)),
+          { entries: [], cursor: null },
         );
+        await expectJson(
+          await write(".hidden/foo..bar.md", "valid dotted path"),
+          201,
+        );
+        assert.equal(
+          await (await request(entryUrl(blob, ".hidden/foo..bar.md"))).text(),
+          "valid dotted path",
+        );
+      } finally {
+        await fixture.stop();
       }
-      assert.deepEqual(
-        await expectJson(await request(`/v1/blobs/${blob}/entries`)),
-        { entries: [], cursor: null },
-      );
-      await expectJson(
-        await write(".hidden/foo..bar.md", "valid dotted path"),
-        201,
-      );
-      assert.equal(
-        await (await request(entryUrl(blob, ".hidden/foo..bar.md"))).text(),
-        "valid dotted path",
-      );
     },
   },
   {
