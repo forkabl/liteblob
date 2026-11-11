@@ -1,0 +1,17 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "liteblob",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-07",
+  "secrets": { "required": ["ADMIN_SECRET"] },
+  "durable_objects": {
+    "bindings": [
+      { "name": "ACCOUNT", "class_name": "Account" },
+      { "name": "BLOBS", "class_name": "BlobStore" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Account", "BlobStore"] }
+  ],
+  "observability": { "enabled": true }
+}

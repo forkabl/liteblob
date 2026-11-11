@@ -1,0 +1,461 @@
+// MCP endpoint, driven by the official MCP client over Streamable HTTP in both
+// protocol eras: 2026-07-28 (modern) and the 2025-11-25 stateless fallback (legacy).
+
+import {
+  Client,
+  StreamableHTTPClientTransport,
+} from "@modelcontextprotocol/client";
+import { assert } from "../lib.mjs";
+
+const ERAS = {
+  modern: { version: "2026-07-28", options: { pin: "2026-07-28" } },
+  legacy: { version: "2025-11-25", options: "legacy" },
+};
+
+const TOOLS = {
+  list_blobs: { readOnlyHint: true },
+  list_entries: { readOnlyHint: true },
+  read_entry: { readOnlyHint: true },
+  search: { readOnlyHint: true },
+  write_entry: { readOnlyHint: false, destructiveHint: true },
+  append_entry: { readOnlyHint: false, destructiveHint: false },
+  delete_entry: { readOnlyHint: false, destructiveHint: true },
+};
+
+/** Connects an MCP client with a fresh machine token, in the given era. */
+async function connect(ctx, era, token) {
+  token ??= (await ctx.addMachine()).token;
+  const client = new Client(
+    { name: "liteblob-e2e", version: "0.0.0" },
+    { versionNegotiation: { mode: ERAS[era].options } },
+  );
+  const transport = new StreamableHTTPClientTransport(
+    new URL(`${ctx.url}/mcp`),
+    {
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    },
+  );
+  await client.connect(transport);
+  assert.equal(client.getProtocolEra(), era);
+  assert.equal(client.getNegotiatedProtocolVersion(), ERAS[era].version);
+  return client;
+}
+
+/** Calls a tool that must succeed and returns its structured result. */
+async function call(client, name, args = {}) {
+  const result = await client.callTool({ name, arguments: args });
+  assert.ok(!result.isError, `${name} failed: ${JSON.stringify(result)}`);
+  assert.deepEqual(
+    JSON.parse(result.content[0].text),
+    result.structuredContent,
+  );
+  return result.structuredContent;
+}
+
+/** Calls a tool that must fail with a domain error and returns that error. */
+async function callError(client, name, args, code) {
+  const result = await client.callTool({ name, arguments: args });
+  assert.equal(
+    result.isError,
+    true,
+    `${name} should fail: ${JSON.stringify(result)}`,
+  );
+  const error = result.structuredContent?.error;
+  assert.equal(error?.code, code, `${name}: ${JSON.stringify(result)}`);
+  assert.deepEqual(
+    JSON.parse(result.content[0].text),
+    result.structuredContent,
+  );
+  return error;
+}
+
+/** A raw MCP POST, for checks on the HTTP layer in front of the protocol. */
+function rawPost(ctx, { token, origin } = {}) {
+  const headers = {
+    Accept: "application/json, text/event-stream",
+    "Content-Type": "application/json",
+  };
+  if (origin) headers.Origin = origin;
+  return ctx.request("/mcp", {
+    method: "POST",
+    token,
+    headers,
+    json: {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-11-25",
+        capabilities: {},
+        clientInfo: { name: "raw", version: "0.0.0" },
+      },
+    },
+  });
+}
+
+async function expectUnauthorized(response) {
+  assert.equal(response.status, 401, await response.text());
+  assert.equal(
+    response.headers.get("www-authenticate"),
+    'Bearer realm="liteblob"',
+  );
+}
+
+const perEra = (name, run) =>
+  Object.keys(ERAS).map((era) => ({
+    name: `${name} (${era})`,
+    run: (ctx) => run(ctx, era),
+  }));
+
+export const checks = [
+  ...perEra(
+    "mcp: tools/list returns the seven tools with annotations",
+    async (ctx, era) => {
+      const client = await connect(ctx, era);
+      const { tools } = await client.listTools();
+      assert.deepEqual(
+        tools.map((tool) => tool.name).sort(),
+        Object.keys(TOOLS).sort(),
+      );
+      for (const tool of tools) {
+        assert.ok(tool.description, `${tool.name} has a description`);
+        assert.deepEqual(tool.annotations, {
+          ...TOOLS[tool.name],
+          openWorldHint: false,
+        });
+      }
+      const write = tools.find((tool) => tool.name === "write_entry");
+      assert.deepEqual(write.inputSchema.required.sort(), [
+        "blob",
+        "content",
+        "expected_version",
+        "path",
+      ]);
+      // Validation runs in the tool, but the advertised schema keeps every constraint.
+      const version = write.inputSchema.properties.expected_version;
+      assert.equal(version.type, "integer");
+      assert.equal(version.minimum, 0);
+      assert.ok(version.description);
+      assert.match(client.getInstructions() ?? "", /expected_version/);
+      await client.close();
+    },
+  ),
+
+  ...perEra(
+    "mcp: write, read, list, search, append, delete",
+    async (ctx, era) => {
+      const blob = await ctx.createBlob("mcp");
+      const client = await connect(ctx, era);
+      const path = "notes/plan.md";
+      const marker = `zebra${Date.now()}`;
+
+      const { blobs } = await call(client, "list_blobs");
+      assert.ok(blobs.some((item) => item.name === blob));
+
+      const created = await call(client, "write_entry", {
+        blob,
+        path,
+        content: `# Plan\n${marker}\n`,
+        expected_version: 0,
+      });
+      assert.equal(created.version, 1);
+
+      const read = await call(client, "read_entry", { blob, path });
+      assert.equal(read.content, `# Plan\n${marker}\n`);
+      assert.equal(read.version, 1);
+
+      const updated = await call(client, "write_entry", {
+        blob,
+        path,
+        content: `# Plan v2\n${marker}\n`,
+        expected_version: 1,
+      });
+      assert.equal(updated.version, 2);
+
+      const page = await call(client, "list_entries", {
+        blob,
+        prefix: "notes/",
+      });
+      assert.deepEqual(
+        page.entries.map((entry) => [entry.path, entry.version]),
+        [[path, 2]],
+      );
+      assert.equal(page.cursor, null);
+
+      const inBlob = await call(client, "search", { query: marker, blob });
+      assert.deepEqual(
+        inBlob.hits.map((hit) => [hit.blob, hit.path]),
+        [[blob, path]],
+      );
+      const everywhere = await call(client, "search", { query: marker });
+      assert.ok(
+        everywhere.hits.some((hit) => hit.blob === blob && hit.path === path),
+      );
+
+      await call(client, "append_entry", {
+        blob,
+        path: "log.md",
+        content: "one\n",
+      });
+      const appended = await call(client, "append_entry", {
+        blob,
+        path: "log.md",
+        content: "two\n",
+      });
+      assert.equal(appended.version, 2);
+      const log = await call(client, "read_entry", { blob, path: "log.md" });
+      assert.equal(log.content, "one\ntwo\n");
+
+      await call(client, "delete_entry", { blob, path, expected_version: 2 });
+      await call(client, "delete_entry", { blob, path: "log.md" });
+      await callError(client, "read_entry", { blob, path }, "NOT_FOUND");
+      const empty = await call(client, "list_entries", { blob });
+      assert.deepEqual(empty.entries, []);
+      await client.close();
+    },
+  ),
+
+  {
+    name: "mcp: parity with HTTP",
+    async run(ctx) {
+      const blob = await ctx.createBlob("mcp");
+      const { token } = await ctx.addMachine();
+      const client = await connect(ctx, "modern", token);
+      const entry = (path) =>
+        `/v1/blobs/${blob}/entries/${path.split("/").map(encodeURIComponent).join("/")}`;
+
+      // Written over MCP, read over HTTP.
+      await call(client, "write_entry", {
+        blob,
+        path: "a/from-mcp.md",
+        content: "hello from mcp\n",
+        expected_version: 0,
+      });
+      const viaHttp = await ctx.request(entry("a/from-mcp.md"), { token });
+      assert.equal(viaHttp.status, 200);
+      assert.equal(await viaHttp.text(), "hello from mcp\n");
+      assert.equal(viaHttp.headers.get("etag"), '"1"');
+
+      // Written over HTTP, read over MCP.
+      const put = await ctx.request(entry("a/from-http.md"), {
+        method: "PUT",
+        token,
+        headers: { "If-None-Match": "*", "Content-Type": "text/plain" },
+        body: "hello from http\n",
+      });
+      assert.equal(put.status, 201, await put.text());
+      const viaMcp = await call(client, "read_entry", {
+        blob,
+        path: "a/from-http.md",
+      });
+      assert.equal(viaMcp.content, "hello from http\n");
+      assert.equal(viaMcp.version, 1);
+
+      // Same listing and the same search hits on both surfaces.
+      const listHttp = await ctx.request(
+        `/v1/blobs/${blob}/entries?prefix=a/`,
+        {
+          token,
+        },
+      );
+      assert.equal(listHttp.status, 200);
+      assert.deepEqual(
+        await call(client, "list_entries", { blob, prefix: "a/" }),
+        await listHttp.json(),
+      );
+      const searchHttp = await ctx.request(`/v1/blobs/${blob}/search?q=hello`, {
+        token,
+      });
+      assert.equal(searchHttp.status, 200);
+      const { hits } = await call(client, "search", { query: "hello", blob });
+      assert.equal(hits.length, 2);
+      assert.deepEqual({ hits }, await searchHttp.json());
+      await client.close();
+    },
+  },
+
+  ...perEra(
+    "mcp: CONFLICT is a tool error with current_version",
+    async (ctx, era) => {
+      const blob = await ctx.createBlob("mcp");
+      const client = await connect(ctx, era);
+      const args = { blob, path: "state.json", content: "{}" };
+      await call(client, "write_entry", { ...args, expected_version: 0 });
+      await call(client, "write_entry", { ...args, expected_version: 1 });
+
+      const stale = await callError(
+        client,
+        "write_entry",
+        { ...args, expected_version: 1 },
+        "CONFLICT",
+      );
+      assert.equal(stale.current_version, 2);
+      const exists = await callError(
+        client,
+        "write_entry",
+        { ...args, expected_version: 0 },
+        "CONFLICT",
+      );
+      assert.equal(exists.current_version, 2);
+      const deleteStale = await callError(
+        client,
+        "delete_entry",
+        { blob, path: "state.json", expected_version: 1 },
+        "CONFLICT",
+      );
+      assert.equal(deleteStale.current_version, 2);
+      await client.close();
+    },
+  ),
+
+  {
+    name: "mcp: unknown blob and invalid input are tool errors",
+    async run(ctx) {
+      const client = await connect(ctx, "modern");
+      const missing = "mcp-missing-blob-0000";
+      await callError(
+        client,
+        "read_entry",
+        { blob: missing, path: "a.md" },
+        "NOT_FOUND",
+      );
+      await callError(
+        client,
+        "search",
+        { query: "x", blob: missing },
+        "NOT_FOUND",
+      );
+      const blob = await ctx.createBlob("mcp");
+      await callError(
+        client,
+        "read_entry",
+        { blob, path: "../etc" },
+        "INVALID",
+      );
+      await callError(
+        client,
+        "read_entry",
+        { blob, path: "nope.md" },
+        "NOT_FOUND",
+      );
+      await client.close();
+    },
+  },
+
+  ...perEra(
+    "mcp: schema violations are INVALID tool errors, unknown tools are protocol errors",
+    async (ctx, era) => {
+      const blob = await ctx.createBlob("mcp");
+      const client = await connect(ctx, era);
+      const write = { blob, path: "a.md", content: "x" };
+      for (const [name, args, field] of [
+        ["write_entry", { ...write, expected_version: -1 }, "expected_version"],
+        [
+          "write_entry",
+          { ...write, expected_version: 1.5 },
+          "expected_version",
+        ],
+        [
+          "write_entry",
+          { ...write, expected_version: "0" },
+          "expected_version",
+        ],
+        ["write_entry", { blob, path: "a.md", expected_version: 0 }, "content"],
+        [
+          "delete_entry",
+          { blob, path: "a.md", expected_version: -1 },
+          "expected_version",
+        ],
+        ["read_entry", { blob }, "path"],
+        ["list_entries", { blob, limit: 0 }, "limit"],
+        ["search", { query: "x", limit: 51 }, "limit"],
+      ]) {
+        const error = await callError(client, name, args, "INVALID");
+        assert.match(error.message, new RegExp(field), JSON.stringify(error));
+      }
+      assert.deepEqual(
+        (await call(client, "list_entries", { blob })).entries,
+        [],
+      );
+      await assert.rejects(
+        client.callTool({ name: "no_such_tool", arguments: {} }),
+      );
+      await client.close();
+    },
+  ),
+
+  {
+    name: "mcp: missing, malformed, unknown, revoked and admin tokens get HTTP 401",
+    async run(ctx) {
+      const machine = await ctx.addMachine();
+      assert.equal((await rawPost(ctx, { token: machine.token })).status, 200);
+
+      await expectUnauthorized(await rawPost(ctx));
+      await expectUnauthorized(await rawPost(ctx, { token: "lb_nope" }));
+      await expectUnauthorized(
+        await rawPost(ctx, { token: `lb_${"0".repeat(16)}_${"A".repeat(43)}` }),
+      );
+      await expectUnauthorized(await rawPost(ctx, { token: ctx.adminSecret }));
+
+      const revoke = await ctx.admin(`/v1/admin/machines/${machine.id}`, {
+        method: "DELETE",
+      });
+      assert.equal(revoke.status, 204, await revoke.text());
+      await expectUnauthorized(await rawPost(ctx, { token: machine.token }));
+
+      // The official client surfaces the 401 as a connect failure.
+      await assert.rejects(connect(ctx, "modern", machine.token));
+      await assert.rejects(connect(ctx, "legacy", machine.token));
+    },
+  },
+
+  {
+    name: "mcp: a foreign Origin gets 403, the Worker's own origin is allowed",
+    async run(ctx) {
+      const { token } = await ctx.addMachine();
+      const foreign = await rawPost(ctx, {
+        token,
+        origin: "https://evil.example",
+      });
+      assert.equal(foreign.status, 403, await foreign.text());
+      const opaque = await rawPost(ctx, { token, origin: "null" });
+      assert.equal(opaque.status, 403, await opaque.text());
+      // Checked before auth, so a cross-site request learns nothing about tokens.
+      assert.equal(
+        (await rawPost(ctx, { origin: "https://evil.example" })).status,
+        403,
+      );
+      const own = await rawPost(ctx, { token, origin: ctx.url });
+      assert.equal(own.status, 200, await own.text());
+      // Origin is checked before method dispatch, so other methods get 403 too.
+      for (const method of ["GET", "DELETE", "OPTIONS"]) {
+        const response = await ctx.request("/mcp", {
+          method,
+          token,
+          headers: { Origin: "https://evil.example" },
+        });
+        assert.equal(
+          response.status,
+          403,
+          `${method}: ${await response.text()}`,
+        );
+      }
+    },
+  },
+
+  {
+    name: "mcp: GET, DELETE and OPTIONS get 405",
+    async run(ctx) {
+      const { token } = await ctx.addMachine();
+      for (const method of ["GET", "DELETE", "OPTIONS"]) {
+        const response = await ctx.request("/mcp", { method, token });
+        assert.equal(
+          response.status,
+          405,
+          `${method}: ${await response.text()}`,
+        );
+        assert.equal(response.headers.get("allow"), "POST");
+      }
+    },
+  },
+];

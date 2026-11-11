@@ -1,0 +1,36 @@
+{
+  "name": "liteblob",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --ip 127.0.0.1",
+    "deploy": "wrangler deploy",
+    "types": "wrangler types",
+    "check": "biome check . && wrangler types && tsc --noEmit",
+    "format": "biome check --write .",
+    "e2e": "node tests/e2e/run.mjs"
+  },
+  "cloudflare": {
+    "bindings": {
+      "ADMIN_SECRET": {
+        "description": "Password for the admin console at `/admin` and the admin API. Use a long random string, for example the output of `openssl rand -base64 32`."
+      }
+    }
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "2.4.0",
+    "hono": "4.13.18",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.6",
+    "@modelcontextprotocol/client": "2.4.0",
+    "typescript": "7.0.2",
+    "wrangler": "4.160.0"
+  },
+  "allowScripts": {
+    "workerd@1.20261110.1": true,
+    "esbuild@0.28.2": true
+  }
+}
