@@ -14,11 +14,12 @@ import { connectionSession } from "./auth";
 import { LIMITS, LiteblobError } from "./contracts";
 import type { ConnectionSession } from "./service";
 
-const INSTRUCTIONS = `Liteblob is a shared store of text entries, used by many agent sessions at once. A blob is a named set of entries addressed by paths like notes/plan.md.
+const instructions = (
+  blob: string,
+) => `This server is connected to the Liteblob blob '${blob}': a set of text entries addressed by paths like notes/plan.md, shared by many agent sessions at once. Every tool works on this blob.
 To change an entry: read it to get its version, then write_entry with that expected_version (0 creates a new entry). On a CONFLICT error, someone else changed it: re-read, merge your change into their content, and retry. Never retry with current_version without re-reading.
 Use append_entry for logs and progress notes; it never conflicts. Use search to find what other sessions wrote.`;
 
-const blob = z.string().describe("Blob name, as returned by list_blobs");
 const path = z
   .string()
   .describe("Entry path, for example notes/plan.md or state/progress.json");
@@ -104,10 +105,11 @@ async function run<T>(
   }
 }
 
-function liteblobServer(session: ConnectionSession): McpServer {
+/** The six entry tools, all bound to the token's blob. */
+function liteblobServer(session: ConnectionSession, blob: string): McpServer {
   const server = new McpServer(
     { name: "liteblob", version: "0.1.0" },
-    { instructions: INSTRUCTIONS },
+    { instructions: instructions(blob) },
   );
   const tool = <S extends z.ZodType>(
     name: string,
@@ -128,32 +130,19 @@ function liteblobServer(session: ConnectionSession): McpServer {
   };
 
   tool(
-    "list_blobs",
-    {
-      title: "List blobs",
-      description:
-        "List the blobs you can use. Every other tool takes one of these names as `blob`.",
-      input: z.object({}),
-      annotations: READ,
-    },
-    async () => ({ blobs: await session.listBlobs() }),
-  );
-
-  tool(
     "list_entries",
     {
       title: "List entries",
       description:
-        "List entries in a blob by path, with version, size and last update. Filter with `prefix` (for example `notes/`). If the result has a non-null `cursor`, pass it back to get the next page.",
-      input: z.object({
-        blob,
+        "List entries by path, with version, size and last update. Filter with `prefix` (for example `notes/`). If the result has a non-null `cursor`, pass it back to get the next page.",
+      input: z.strictObject({
         prefix: z.string().optional().describe("Only paths starting with this"),
         cursor: z.string().optional().describe("Cursor from the previous page"),
         limit: z.number().int().min(1).max(LIMITS.listMax).optional(),
       }),
       annotations: READ,
     },
-    ({ blob, ...options }) => session.list(blob, defined(options)),
+    (options) => session.list(blob, defined(options)),
   );
 
   tool(
@@ -162,10 +151,10 @@ function liteblobServer(session: ConnectionSession): McpServer {
       title: "Read entry",
       description:
         "Read one entry's content and version. Pass that `version` as `expected_version` when you write or delete it.",
-      input: z.object({ blob, path }),
+      input: z.strictObject({ path }),
       annotations: READ,
     },
-    ({ blob, path }) => session.read(blob, path),
+    ({ path }) => session.read(blob, path),
   );
 
   tool(
@@ -174,8 +163,7 @@ function liteblobServer(session: ConnectionSession): McpServer {
       title: "Write entry",
       description:
         "Create or replace an entry's full content. `expected_version` is the `version` you last read, or 0 to create a new entry. If the entry changed since, this fails with CONFLICT and `current_version`: re-read, merge your change, and retry. For logs and progress notes, use append_entry instead.",
-      input: z.object({
-        blob,
+      input: z.strictObject({
         path,
         content: z.string().describe("The complete new content (UTF-8 text)"),
         expected_version: expectedVersion.describe(
@@ -184,7 +172,7 @@ function liteblobServer(session: ConnectionSession): McpServer {
       }),
       annotations: REPLACE,
     },
-    ({ blob, path, content, expected_version }) =>
+    ({ path, content, expected_version }) =>
       session.write(blob, path, content, expected_version),
   );
 
@@ -194,14 +182,13 @@ function liteblobServer(session: ConnectionSession): McpServer {
       title: "Append to entry",
       description:
         "Append text to the end of an entry, creating it if missing. Never conflicts, so use it for logs and progress notes. Text is added as is: end it with a newline to keep one note per line.",
-      input: z.object({
-        blob,
+      input: z.strictObject({
         path,
         content: z.string().describe("Text to append"),
       }),
       annotations: ADD,
     },
-    ({ blob, path, content }) => session.append(blob, path, content),
+    ({ path, content }) => session.append(blob, path, content),
   );
 
   tool(
@@ -210,8 +197,7 @@ function liteblobServer(session: ConnectionSession): McpServer {
       title: "Delete entry",
       description:
         "Delete an entry. With `expected_version`, it only deletes if nobody changed the entry since you read it (else CONFLICT). Without it, it deletes unconditionally.",
-      input: z.object({
-        blob,
+      input: z.strictObject({
         path,
         expected_version: expectedVersion
           .optional()
@@ -219,7 +205,7 @@ function liteblobServer(session: ConnectionSession): McpServer {
       }),
       annotations: REPLACE,
     },
-    ({ blob, path, expected_version }) =>
+    ({ path, expected_version }) =>
       session.remove(blob, path, expected_version ?? null),
   );
 
@@ -228,16 +214,15 @@ function liteblobServer(session: ConnectionSession): McpServer {
     {
       title: "Search",
       description:
-        "Full-text search over entry paths and content, best matches first. Searches every blob unless `blob` is given. Returns paths with snippets; use read_entry for the full content.",
-      input: z.object({
+        "Full-text search over entry paths and content, best matches first. Returns paths with snippets; use read_entry for the full content.",
+      input: z.strictObject({
         query: z.string().describe("Words to search for"),
-        blob: blob.optional().describe("Search only this blob"),
         limit: z.number().int().min(1).max(LIMITS.searchMax).optional(),
       }),
       annotations: READ,
     },
-    async ({ query, ...options }) => ({
-      hits: await session.search(query, defined(options)),
+    async ({ query, limit }) => ({
+      hits: await session.search(query, { blob, ...defined({ limit }) }),
     }),
   );
 
@@ -273,10 +258,10 @@ mcpRoutes.use("*", async (c, next) => {
 mcpRoutes.post("/", async (c) => {
   // Failing here, before the MCP handler, turns a bad token into an HTTP 401.
   const session = connectionSession(c.req.raw, c.env);
-  await session.whoami();
+  const { blob } = await session.whoami();
   // The handler holds no state, so building it per request is cheap and lets
-  // every tool close over the authenticated session.
-  const handler = createMcpHandler(() => liteblobServer(session), {
+  // every tool close over the authenticated session and its blob.
+  const handler = createMcpHandler(() => liteblobServer(session, blob), {
     legacy: "stateless",
     maxRequestBodySize,
   });
