@@ -263,9 +263,11 @@ checks.push(
         form: { label: unique("metadata") },
       });
       assert.equal(response.status, 200);
-      assert.match(
-        await response.text(),
-        /Copy this now, it will not be shown again/,
+      assert.ok(
+        (await response.text()).includes(
+          "Copy this now, it will not be shown again",
+        ),
+        "show the one-time token warning",
       );
     },
   },
@@ -285,7 +287,7 @@ checks.push(
       });
       assert.equal(refused.headers.get("cache-control"), "no-store");
       assert.equal(refused.headers.get("referrer-policy"), "no-referrer");
-      await ctx.expectProblem(refused, 400, "INVALID");
+      await expectConsoleError(refused, 400, /Type the blob name exactly/);
 
       const html = await (await consoleRequest(ctx)).text();
       assert.ok(html.includes(name));
@@ -309,7 +311,14 @@ checks.push(
       });
       assert.equal(response.status, 200);
       const result = await response.text();
-      assert.match(result, /Copy this now, it will not be shown again/);
+      assert.ok(
+        result.includes("Copy this now, it will not be shown again"),
+        "show the one-time token warning",
+      );
+      assert.ok(
+        result.includes("Run this on the machine you are adding"),
+        "show the destination machine instruction",
+      );
       assert.ok(!result.includes(label));
       assert.ok(result.includes("&lt;img src=x onerror=&#39;x&#39;&gt;"));
       const token = result.match(/lb_[0-9a-f]{16}_[A-Za-z0-9_-]{43}/)?.[0];
@@ -339,3 +348,56 @@ checks.push(
     },
   },
 );
+
+async function expectConsoleError(response, status, message) {
+  assert.equal(response.status, status);
+  assert.match(response.headers.get("content-type") ?? "", /text\/html/);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+  assert.match(
+    response.headers.get("content-security-policy") ?? "",
+    /frame-ancestors 'none'/,
+  );
+  const html = await response.text();
+  assert.match(html, /<!doctype html>/);
+  assert.match(html, message);
+  assert.match(html, /href="\/admin">Back to admin<\/a>/);
+  return html;
+}
+
+checks.push({
+  name: "console: render duplicate, invalid and missing-resource errors as HTML",
+  async run(ctx) {
+    const name = await ctx.createBlob("console-errors");
+    await expectConsoleError(
+      await consoleRequest(ctx, "/admin/blobs", {
+        method: "POST",
+        form: { name },
+      }),
+      409,
+      /already exists/,
+    );
+    await expectConsoleError(
+      await consoleRequest(ctx, "/admin/machines", {
+        method: "POST",
+        form: { label: "  " },
+      }),
+      400,
+      /Labels are 1-64 characters/,
+    );
+    const missing = unique("console-missing");
+    await expectConsoleError(
+      await consoleRequest(ctx, `/admin/blobs/${missing}/delete`, {
+        method: "POST",
+        form: { confirmation: missing },
+      }),
+      404,
+      /not found/,
+    );
+    const api = await ctx.admin("/v1/admin/blobs", {
+      method: "POST",
+      json: { name },
+    });
+    await ctx.expectProblem(api, 409, "ALREADY_EXISTS");
+  },
+});

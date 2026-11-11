@@ -27,7 +27,7 @@ function page(title: string, content: string): string {
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)} | Liteblob</title>
 <style>
 :root{font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#19232e;background:#f6f8fa;line-height:1.5;color-scheme:light}
-*{box-sizing:border-box}body{margin:0}main{max-width:1120px;margin:0 auto;padding:40px 24px 64px}header{margin-bottom:32px}h1{font-size:28px;letter-spacing:-.7px;margin:0 0 4px}h2{font-size:20px;margin:0}p{margin:8px 0 16px}.muted{color:#526171}section{background:#fff;border:1px solid #d7dfe6;border-radius:10px;margin-top:24px;padding:24px}.section-head{display:flex;justify-content:space-between;gap:20px;align-items:center;margin-bottom:20px}.create{display:flex;align-items:end;gap:10px;flex-wrap:wrap}label{display:block;font-size:13px;font-weight:600}input{display:block;margin-top:6px;padding:9px 11px;border:1px solid #9ba9b6;border-radius:5px;font:inherit;max-width:100%;width:220px}button,.back{display:inline-block;padding:10px 14px;border:1px solid transparent;border-radius:5px;background:#234c76;color:white;font:inherit;font-size:13px;font-weight:600;cursor:pointer;text-decoration:none;white-space:nowrap}button:hover,.back:hover{background:#173956}button.danger{background:#fff;border-color:#d8a5a5;color:#a02323}button.danger:hover{background:#fff2f2}input:focus-visible,button:focus-visible,a:focus-visible{outline:3px solid #87b7e2;outline-offset:3px}.table-scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;text-align:left;font-size:13px}caption{text-align:left;color:#526171;padding-bottom:12px}th{color:#526171;font-weight:600;border-bottom:1px solid #d7dfe6;white-space:nowrap}th,td{padding:14px 12px;vertical-align:top}th:first-child,td:first-child{padding-left:0}th:last-child,td:last-child{padding-right:0}td{border-bottom:1px solid #edf0f3}tbody th{color:inherit;border-bottom:1px solid #edf0f3}tbody tr:last-child th,tbody tr:last-child td{border-bottom:0}code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;overflow-wrap:anywhere}.delete{display:flex;gap:8px;align-items:end}.delete input{width:100%}.delete label{font-size:12px;flex:1;min-width:160px;overflow-wrap:anywhere}.empty{color:#526171;padding:24px 0}.warning{border-left:4px solid #b47813;background:#fff8e8;padding:14px 18px}.secret{display:block;white-space:pre-wrap;overflow-wrap:anywhere;background:#f3f6f9;border:1px solid #d7dfe6;padding:16px;border-radius:5px;font-size:14px}dt{font-weight:600;margin-top:24px}dd{margin:8px 0 24px}.machine-label{max-width:220px;overflow-wrap:anywhere}.date{white-space:nowrap}
+*{box-sizing:border-box}body{margin:0}main{max-width:1120px;margin:0 auto;padding:40px 24px 64px}header{margin-bottom:32px}h1{font-size:28px;letter-spacing:-.7px;margin:0 0 4px}h2{font-size:20px;margin:0}p{margin:8px 0 16px}.muted{color:#526171}section{background:#fff;border:1px solid #d7dfe6;border-radius:10px;margin-top:24px;padding:24px}.section-head{display:flex;justify-content:space-between;gap:20px;align-items:center;margin-bottom:20px}.create{display:flex;align-items:end;gap:10px;flex-wrap:wrap}label{display:block;font-size:13px;font-weight:600}input{display:block;margin-top:6px;padding:9px 11px;border:1px solid #9ba9b6;border-radius:5px;font:inherit;max-width:100%;width:220px}button,.back{display:inline-block;padding:10px 14px;border:1px solid transparent;border-radius:5px;background:#234c76;color:white;font:inherit;font-size:13px;font-weight:600;cursor:pointer;text-decoration:none;white-space:nowrap}button:hover,.back:hover{background:#173956}button.danger{background:#fff;border-color:#d8a5a5;color:#a02323}button.danger:hover{background:#fff2f2}input:focus-visible,button:focus-visible,a:focus-visible{outline:3px solid #87b7e2;outline-offset:3px}.table-scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;text-align:left;font-size:13px}caption{text-align:left;color:#526171;padding-bottom:12px}th{color:#526171;font-weight:600;border-bottom:1px solid #d7dfe6;white-space:nowrap}th,td{padding:14px 12px;vertical-align:top}th:first-child,td:first-child{padding-left:0}th:last-child,td:last-child{padding-right:0}td{border-bottom:1px solid #edf0f3}tbody th{color:inherit;border-bottom:1px solid #edf0f3}tbody tr:last-child th,tbody tr:last-child td{border-bottom:0}code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;white-space:nowrap}.delete{display:flex;gap:8px;align-items:center;min-width:250px}.delete input{width:180px;min-width:160px;margin:0;font-weight:400}.visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}.empty{color:#526171;padding:24px 0}.warning{border-left:4px solid #b47813;background:#fff8e8;padding:14px 18px}.secret{display:block;white-space:pre-wrap;overflow-wrap:anywhere;background:#f3f6f9;border:1px solid #d7dfe6;padding:16px;border-radius:5px;font-size:14px}dt{font-weight:600;margin-top:24px}dd{margin:8px 0 24px}.machine-label{max-width:220px;overflow-wrap:anywhere}.date,.size{white-space:nowrap}.table-scroll{overscroll-behavior-x:contain}caption{white-space:normal;max-width:100%}
 @media(max-width:720px){main{padding:24px 16px 40px}section{padding:18px}.section-head{display:block}.create{margin-top:16px}.create label{flex:1;min-width:150px}input{width:100%}h1{font-size:25px}}
 </style></head><body><main><header><h1>Liteblob</h1><p class="muted">Your shared store for agent sessions.</p></header>${content}</main></body></html>`;
 }
@@ -78,7 +78,11 @@ consoleRoutes.use("*", async (c, next) => {
         "WWW-Authenticate": 'Basic realm="Liteblob admin", charset="UTF-8"',
       },
     );
-    return c.newResponse(response.body, response);
+    response.headers.set("Content-Type", "text/html; charset=utf-8");
+    return c.newResponse(
+      errorPage("Sign in required", "Admin password required"),
+      response,
+    );
   }
   if (c.req.method !== "GET" && c.req.method !== "HEAD") {
     const origin = c.req.header("Origin");
@@ -87,21 +91,37 @@ consoleRoutes.use("*", async (c, next) => {
         ? c.req.header("Sec-Fetch-Site") === "same-origin"
         : origin === new URL(c.req.url).origin;
     if (!valid) {
-      return c.body(
-        JSON.stringify({
-          type: "about:blank",
-          title: "Forbidden",
-          status: 403,
-          code: "FORBIDDEN",
-          detail: "A same-origin form submission is required",
-        }),
+      return c.html(
+        errorPage(
+          "Submission blocked",
+          "A same-origin form submission is required",
+        ),
         403,
-        { "Content-Type": "application/problem+json" },
       );
     }
   }
   await next();
   secure();
+});
+
+function errorPage(title: string, message: string): string {
+  return page(
+    title,
+    `<section><h2>${escapeHtml(title)}</h2><p>${escapeHtml(message)}</p><a class="back" href="/admin">Back to admin</a></section>`,
+  );
+}
+
+consoleRoutes.onError((error, c) => {
+  if (error instanceof LiteblobError) {
+    const response = problem(error);
+    response.headers.set("Content-Type", "text/html; charset=utf-8");
+    return c.newResponse(
+      errorPage("Request could not be completed", error.message),
+      response,
+    );
+  }
+  console.error("console error", error);
+  return c.html(errorPage("Something went wrong", "Please try again."), 500);
 });
 
 consoleRoutes.get("/", async (c) => {
@@ -113,7 +133,7 @@ consoleRoutes.get("/", async (c) => {
   const blobRows = blobs
     .map(
       (blob) =>
-        `<tr><th scope="row"><code>${escapeHtml(blob.name)}</code></th><td>${blob.entries}</td><td>${size(blob.bytes)}</td><td class="date">${date(blob.created_at)}</td><td><form class="delete" method="post" action="/admin/blobs/${escapeHtml(blob.name)}/delete"><label>Type ${escapeHtml(blob.name)} to confirm<input name="confirmation" aria-label="Confirm deletion of ${escapeHtml(blob.name)}" autocomplete="off" required></label><button class="danger" type="submit">Delete</button></form></td></tr>`,
+        `<tr><th scope="row"><code>${escapeHtml(blob.name)}</code></th><td>${blob.entries}</td><td class="size">${size(blob.bytes)}</td><td class="date">${date(blob.created_at)}</td><td><form class="delete" method="post" action="/admin/blobs/${escapeHtml(blob.name)}/delete"><label class="visually-hidden" for="delete-${escapeHtml(blob.name)}">Type ${escapeHtml(blob.name)} to confirm deletion</label><input id="delete-${escapeHtml(blob.name)}" name="confirmation" placeholder="${escapeHtml(blob.name)}" autocomplete="off" required><button class="danger" type="submit">Delete</button></form></td></tr>`,
     )
     .join("");
   const machineRows = machines
@@ -126,8 +146,8 @@ consoleRoutes.get("/", async (c) => {
     page(
       "Admin",
       `
-<section aria-labelledby="blobs-heading"><div class="section-head"><h2 id="blobs-heading">Blobs</h2><form class="create" method="post" action="/admin/blobs"><label>Blob name<input name="name" pattern="[a-z0-9][a-z0-9-]{0,62}" maxlength="63" placeholder="my-notes" required></label><button type="submit">Create blob</button></form></div><div class="table-scroll"><table><caption>Deleting a blob permanently removes all its entries.</caption><thead><tr><th scope="col">Name</th><th scope="col">Entries</th><th scope="col">Size</th><th scope="col">Created</th><th scope="col">Delete blob</th></tr></thead><tbody>${blobRows || '<tr><td class="empty" colspan="5">No blobs yet. Create one to get started.</td></tr>'}</tbody></table></div></section>
-<section aria-labelledby="machines-heading"><div class="section-head"><h2 id="machines-heading">Machines</h2><form class="create" method="post" action="/admin/machines"><label>Machine label<input name="label" maxlength="64" placeholder="macbook" required></label><button type="submit">Add machine</button></form></div><div class="table-scroll"><table><caption>Each machine can read and write every blob. Revoke access at any time.</caption><thead><tr><th scope="col">Label</th><th scope="col">ID</th><th scope="col">Created</th><th scope="col">Last used</th><th scope="col">Access</th></tr></thead><tbody>${machineRows || '<tr><td class="empty" colspan="5">No machines yet. Add one to connect your agents.</td></tr>'}</tbody></table></div></section>`,
+<section aria-labelledby="blobs-heading"><div class="section-head"><h2 id="blobs-heading">Blobs</h2><form class="create" method="post" action="/admin/blobs"><label>Blob name<input name="name" pattern="[a-z0-9][a-z0-9-]{0,62}" maxlength="63" placeholder="my-notes" required></label><button type="submit">Create blob</button></form></div><p class="muted">Deleting a blob permanently removes all its entries.</p><div class="table-scroll" tabindex="0" role="region" aria-label="Blobs table"><table><caption class="visually-hidden">Blobs</caption><thead><tr><th scope="col">Name</th><th scope="col">Entries</th><th scope="col">Size</th><th scope="col">Created</th><th scope="col">Delete blob</th></tr></thead><tbody>${blobRows || '<tr><td class="empty" colspan="5">No blobs yet. Create one to get started.</td></tr>'}</tbody></table></div></section>
+<section aria-labelledby="machines-heading"><div class="section-head"><h2 id="machines-heading">Machines</h2><form class="create" method="post" action="/admin/machines"><label>Machine label<input name="label" maxlength="64" placeholder="macbook" required></label><button type="submit">Add machine</button></form></div><p class="muted">Each machine can read and write every blob. Revoke access at any time.</p><div class="table-scroll" tabindex="0" role="region" aria-label="Machines table"><table><caption class="visually-hidden">Machines</caption><thead><tr><th scope="col">Label</th><th scope="col">ID</th><th scope="col">Created</th><th scope="col">Last used</th><th scope="col">Access</th></tr></thead><tbody>${machineRows || '<tr><td class="empty" colspan="5">No machines yet. Add one to connect your agents.</td></tr>'}</tbody></table></div></section>`,
     ),
   );
 });
@@ -155,7 +175,7 @@ consoleRoutes.post("/machines", async (c) => {
   return c.html(
     page(
       "Machine added",
-      `<section><h2>Machine added: ${escapeHtml(machine.label)}</h2><p class="warning">Copy this now, it will not be shown again.</p><dl><dt>Machine token</dt><dd><code class="secret">${escapeHtml(token)}</code></dd><dt>Install command</dt><dd><code class="secret">${escapeHtml(command)}</code></dd></dl><p>Run the install command on this machine to connect Claude Code and Codex.</p><a class="back" href="/admin">Back to admin</a></section>`,
+      `<section><h2>Machine added: ${escapeHtml(machine.label)}</h2><p class="warning">Copy this now, it will not be shown again.</p><dl><dt>Machine token</dt><dd><code class="secret">${escapeHtml(token)}</code></dd><dt>Install command</dt><dd><code class="secret">${escapeHtml(command)}</code></dd></dl><p>Run this on the machine you are adding to connect Claude Code and Codex.</p><a class="back" href="/admin">Back to admin</a></section>`,
     ),
   );
 });
