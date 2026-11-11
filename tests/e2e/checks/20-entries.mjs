@@ -53,6 +53,44 @@ function rawRequest(ctx, path, token, method = "PUT", body = "content") {
   });
 }
 
+async function localBlobStorage(ctx, blob) {
+  if (process.env.LITEBLOB_URL) {
+    console.log(
+      "SKIP storage fault injection: requires local Wrangler Explorer",
+    );
+    return null;
+  }
+  const base = "/cdn-cgi/local/explorer/api/workers/durable_objects/namespaces";
+  const { result: namespaces } = await expectJson(await ctx.request(base));
+  const account = namespaces.find((item) => item.class === "Account");
+  const store = namespaces.find((item) => item.class === "BlobStore");
+  assert.ok(account && store, "Local Explorer exposes both SQLite namespaces");
+  async function query(namespace, name, sql, params = []) {
+    const result = await expectJson(
+      await ctx.request(`${base}/${namespace.id}/query`, {
+        method: "POST",
+        json: { durable_object_name: name, queries: [{ sql, params }] },
+      }),
+    );
+    assert.equal(result.success, true);
+    const { columns, rows } = result.result[0];
+    return rows.map((row) =>
+      Object.fromEntries(columns.map((column, index) => [column, row[index]])),
+    );
+  }
+  const accountQuery = (sql, params) => query(account, "account", sql, params);
+  const [record] = await accountQuery(
+    "SELECT name, uid, created_at FROM blobs WHERE name = ?",
+    [blob],
+  );
+  assert.ok(record);
+  return {
+    record,
+    accountQuery,
+    query: (sql, params) => query(store, record.uid, sql, params),
+  };
+}
+
 async function setup(ctx) {
   const blob = await ctx.createBlob("entries");
   const machine = await ctx.addMachine();
@@ -390,6 +428,55 @@ export const checks = [
       } finally {
         await client.close();
       }
+    },
+  },
+  {
+    name: "entries: FTS uses stable explicit entry IDs",
+    async run(ctx) {
+      const { blob, request, write } = await setup(ctx);
+      await expectJson(await write("first.txt", "firstuniqueterm"), 201);
+      await expectJson(await write("second.txt", "seconduniqueterm"), 201);
+      await expectJson(await write("third.txt", "thirduniqueterm"), 201);
+      const storage = await localBlobStorage(ctx, blob);
+      if (!storage) return;
+      const before = await storage.query(
+        "SELECT id, path FROM entries ORDER BY path",
+      );
+      const schema = await storage.query("PRAGMA table_info(entries)");
+      assert.ok(
+        schema.some(
+          (column) =>
+            column.name === "id" &&
+            column.type === "INTEGER" &&
+            column.pk === 1,
+        ),
+      );
+      assert.equal(
+        (await request(entryUrl(blob, "first.txt"), { method: "DELETE" }))
+          .status,
+        204,
+      );
+      await storage.query("DELETE FROM entries WHERE deleted = 1");
+      assert.deepEqual(
+        await storage.query("SELECT id, path FROM entries ORDER BY path"),
+        before.filter((row) => row.path !== "first.txt"),
+      );
+      assert.equal(
+        (
+          await search(request, `/v1/blobs/${blob}/search`, "seconduniqueterm")
+        )[0].path,
+        "second.txt",
+      );
+      assert.equal(
+        (
+          await search(request, `/v1/blobs/${blob}/search`, "thirduniqueterm")
+        )[0].path,
+        "third.txt",
+      );
+      assert.deepEqual(
+        await search(request, `/v1/blobs/${blob}/search`, "firstuniqueterm"),
+        [],
+      );
     },
   },
   {

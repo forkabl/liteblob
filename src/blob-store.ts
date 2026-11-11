@@ -16,7 +16,7 @@ import {
 
 type SummaryRow = { [Key in keyof EntrySummary]: EntrySummary[Key] };
 type EntryRow = SummaryRow & { content: string };
-type StoredEntry = EntryRow & { rowid: number; deleted: number };
+type StoredEntry = EntryRow & { id: number; deleted: number };
 type SearchRow = { [Key in keyof SearchHit]: SearchHit[Key] };
 
 const SUMMARY_COLUMNS = "path, version, size, updated_by, updated_at";
@@ -63,7 +63,8 @@ export class BlobStore extends DurableObject<Env> {
           .one();
         if (version < 1) {
           sql.exec(`CREATE TABLE entries (
-            path TEXT PRIMARY KEY,
+            id INTEGER PRIMARY KEY,
+            path TEXT NOT NULL UNIQUE,
             content TEXT NOT NULL,
             deleted INTEGER NOT NULL DEFAULT 0,
             version INTEGER NOT NULL,
@@ -73,7 +74,7 @@ export class BlobStore extends DurableObject<Env> {
             updated_at TEXT NOT NULL
           )`);
           sql.exec(`CREATE VIRTUAL TABLE entry_search USING fts5(
-            path, content, content='entries', content_rowid='rowid', tokenize='unicode61'
+            path, content, content='entries', content_rowid='id', tokenize='unicode61'
           )`);
           sql.exec("INSERT INTO schema_migrations (version) VALUES (1)");
         }
@@ -174,7 +175,7 @@ export class BlobStore extends DurableObject<Env> {
             `SELECT entries.path, entries.version,
                snippet(entry_search, -1, '[', ']', '...', 32) AS snippet,
                bm25(entry_search) AS rank
-             FROM entry_search JOIN entries ON entries.rowid = entry_search.rowid
+             FROM entry_search JOIN entries ON entries.id = entry_search.rowid
              WHERE entry_search MATCH ? AND entries.deleted = 0 ORDER BY rank, entries.path LIMIT ?`,
             match,
             limit,
@@ -226,7 +227,7 @@ export class BlobStore extends DurableObject<Env> {
   private current(path: string): StoredEntry | undefined {
     return this.ctx.storage.sql
       .exec<StoredEntry>(
-        `SELECT rowid, deleted, ${ENTRY_COLUMNS} FROM entries WHERE path = ?`,
+        `SELECT id, deleted, ${ENTRY_COLUMNS} FROM entries WHERE path = ?`,
         path,
       )
       .toArray()[0];
@@ -237,7 +238,7 @@ export class BlobStore extends DurableObject<Env> {
     this.ctx.storage.sql.exec(
       `INSERT INTO entry_search (entry_search, rowid, path, content)
        VALUES ('delete', ?, ?, ?)`,
-      entry.rowid,
+      entry.id,
       entry.path,
       entry.content,
     );
@@ -264,14 +265,14 @@ export class BlobStore extends DurableObject<Env> {
       updated_at: new Date().toISOString(),
     };
     if (current && !current.deleted) this.unindex(current);
-    const { rowid } = this.ctx.storage.sql
-      .exec<{ rowid: number }>(
+    const { id } = this.ctx.storage.sql
+      .exec<{ id: number }>(
         `INSERT INTO entries (path, content, version, size, updated_by, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(path) DO UPDATE SET content = excluded.content, deleted = 0,
            version = excluded.version, size = excluded.size,
            updated_by = excluded.updated_by, updated_at = excluded.updated_at
-         RETURNING rowid`,
+         RETURNING id`,
         path,
         content,
         entry.version,
@@ -283,7 +284,7 @@ export class BlobStore extends DurableObject<Env> {
       .one();
     this.ctx.storage.sql.exec(
       "INSERT INTO entry_search (rowid, path, content) VALUES (?, ?, ?)",
-      rowid,
+      id,
       path,
       content,
     );
