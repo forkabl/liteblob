@@ -1,11 +1,145 @@
+import { readFile } from "node:fs/promises";
+import http from "node:http";
+import https from "node:https";
+import { createRequire } from "node:module";
 import {
   Client,
   StreamableHTTPClientTransport,
 } from "@modelcontextprotocol/client";
-import { assert, unique } from "../lib.mjs";
+import { assert, context, unique } from "../lib.mjs";
 
 const MAX_BYTES = 1024 * 1024;
 const entryUrl = (blob, path) => `/v1/blobs/${blob}/entries/${path}`;
+
+function rawRequest(ctx, path, token, method = "PUT", body = "content") {
+  const target = new URL(ctx.url);
+  const transport = target.protocol === "https:" ? https : http;
+  return new Promise((resolve, reject) => {
+    const pending = transport.request(
+      target,
+      {
+        path,
+        method,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "If-None-Match": "*",
+          "Content-Length": Buffer.byteLength(body),
+        },
+      },
+      (response) => {
+        const chunks = [];
+        response.on("data", (chunk) => chunks.push(chunk));
+        response.on("error", reject);
+        response.on("end", () =>
+          resolve(
+            new Response(Buffer.concat(chunks), {
+              status: response.statusCode,
+              headers: Object.fromEntries(
+                Object.entries(response.headers)
+                  .filter(([, value]) => value !== undefined)
+                  .map(([name, value]) => [
+                    name,
+                    Array.isArray(value) ? value.join(", ") : value,
+                  ]),
+              ),
+            }),
+          ),
+        );
+      },
+    );
+    pending.on("error", reject);
+    pending.setTimeout(10000, () =>
+      pending.destroy(new Error("Raw request timed out")),
+    );
+    pending.end(body);
+  });
+}
+
+async function localBlobStorage(ctx, blob) {
+  if (process.env.LITEBLOB_URL) {
+    console.log(
+      "SKIP storage fault injection: requires local Wrangler Explorer",
+    );
+    return null;
+  }
+  const base = "/cdn-cgi/local/explorer/api/workers/durable_objects/namespaces";
+  const { result: namespaces } = await expectJson(await ctx.request(base));
+  const account = namespaces.find((item) => item.class === "Account");
+  const store = namespaces.find((item) => item.class === "BlobStore");
+  assert.ok(account && store, "Local Explorer exposes both SQLite namespaces");
+  async function query(namespace, name, sql, params = []) {
+    const result = await expectJson(
+      await ctx.request(`${base}/${namespace.id}/query`, {
+        method: "POST",
+        json: { durable_object_name: name, queries: [{ sql, params }] },
+      }),
+    );
+    assert.equal(result.success, true);
+    const { columns, rows } = result.result[0];
+    return rows.map((row) =>
+      Object.fromEntries(columns.map((column, index) => [column, row[index]])),
+    );
+  }
+  const accountQuery = (sql, params) => query(account, "account", sql, params);
+  const [record] = await accountQuery(
+    "SELECT name, uid, created_at FROM blobs WHERE name = ?",
+    [blob],
+  );
+  assert.ok(record);
+  return {
+    record,
+    accountQuery,
+    query: (sql, params) => query(store, record.uid, sql, params),
+  };
+}
+
+async function directWorker() {
+  // Reuse Wrangler's pinned bundler and runtime without adding test dependencies.
+  const requireWrangler = createRequire(import.meta.resolve("wrangler"));
+  const { build } = requireWrangler("esbuild");
+  const { Miniflare, convertV4MiniflareOptions } = requireWrangler("miniflare");
+  const config = JSON.parse(
+    await readFile(new URL("../../../wrangler.jsonc", import.meta.url), "utf8"),
+  );
+  const bundle = await build({
+    entryPoints: [new URL("../../../src/index.ts", import.meta.url).pathname],
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "browser",
+    conditions: ["workerd", "worker", "browser"],
+    external: ["cloudflare:*", "node:*"],
+    target: "esnext",
+  });
+  const adminSecret = crypto.randomUUID();
+  const runtime = new Miniflare(
+    convertV4MiniflareOptions({
+      name: unique("direct-e2e"),
+      compatibilityDate: config.compatibility_date,
+      compatibilityFlags: config.compatibility_flags ?? [],
+      modules: [
+        {
+          type: "ESModule",
+          path: "direct-e2e.mjs",
+          contents: bundle.outputFiles[0].text,
+        },
+      ],
+      bindings: { ADMIN_SECRET: adminSecret },
+      durableObjects: {
+        ACCOUNT: { className: "Account", useSQLite: true },
+        BLOBS: { className: "BlobStore", useSQLite: true },
+      },
+      unsafeDirectSockets: [{ host: "127.0.0.1", port: 0 }],
+      unsafeRegisterWorker: false,
+      cf: false,
+    }),
+  );
+  const url = await runtime.unsafeGetDirectURL();
+  return {
+    ctx: context({ url: url.origin, adminSecret }),
+    stop: () => runtime.dispose(),
+  };
+}
 
 async function setup(ctx) {
   const blob = await ctx.createBlob("entries");
@@ -63,6 +197,7 @@ export const checks = [
         "text/plain; charset=utf-8",
       );
       assert.equal(read.headers.get("etag"), '"1"');
+      assert.equal(read.headers.get("cache-control"), "private, no-cache");
       assert.equal(
         read.headers.get("last-modified"),
         new Date(entry.updated_at).toUTCString(),
@@ -74,6 +209,7 @@ export const checks = [
         });
         assert.equal(cached.status, 304);
         assert.equal(cached.headers.get("etag"), '"1"');
+        assert.equal(cached.headers.get("cache-control"), "private, no-cache");
         assert.equal(await cached.text(), "");
       }
       assert.equal(
@@ -342,6 +478,55 @@ export const checks = [
       } finally {
         await client.close();
       }
+    },
+  },
+  {
+    name: "entries: FTS uses stable explicit entry IDs",
+    async run(ctx) {
+      const { blob, request, write } = await setup(ctx);
+      await expectJson(await write("first.txt", "firstuniqueterm"), 201);
+      await expectJson(await write("second.txt", "seconduniqueterm"), 201);
+      await expectJson(await write("third.txt", "thirduniqueterm"), 201);
+      const storage = await localBlobStorage(ctx, blob);
+      if (!storage) return;
+      const before = await storage.query(
+        "SELECT id, path FROM entries ORDER BY path",
+      );
+      const schema = await storage.query("PRAGMA table_info(entries)");
+      assert.ok(
+        schema.some(
+          (column) =>
+            column.name === "id" &&
+            column.type === "INTEGER" &&
+            column.pk === 1,
+        ),
+      );
+      assert.equal(
+        (await request(entryUrl(blob, "first.txt"), { method: "DELETE" }))
+          .status,
+        204,
+      );
+      await storage.query("DELETE FROM entries WHERE deleted = 1");
+      assert.deepEqual(
+        await storage.query("SELECT id, path FROM entries ORDER BY path"),
+        before.filter((row) => row.path !== "first.txt"),
+      );
+      assert.equal(
+        (
+          await search(request, `/v1/blobs/${blob}/search`, "seconduniqueterm")
+        )[0].path,
+        "second.txt",
+      );
+      assert.equal(
+        (
+          await search(request, `/v1/blobs/${blob}/search`, "thirduniqueterm")
+        )[0].path,
+        "third.txt",
+      );
+      assert.deepEqual(
+        await search(request, `/v1/blobs/${blob}/search`, "firstuniqueterm"),
+        [],
+      );
     },
   },
   {
@@ -658,6 +843,46 @@ export const checks = [
     },
   },
   {
+    name: "entries: raw dot segments are rejected before URL normalization",
+    async run() {
+      // Wrangler's proxy normalizes paths; use workerd's direct HTTP socket.
+      const fixture = await directWorker();
+      const ctx = fixture.ctx;
+      try {
+        const { blob, machine, request, write } = await setup(ctx);
+        for (const path of [
+          "a/../x.md",
+          "a/%2e%2e/x.md",
+          "a/./x.md",
+          "./x.md",
+          "a/%2E/x.md",
+          "a/.%2e/x.md",
+          "a/%2e./x.md",
+        ]) {
+          await ctx.expectProblem(
+            await rawRequest(ctx, entryUrl(blob, path), machine.token),
+            400,
+            "INVALID",
+          );
+        }
+        assert.deepEqual(
+          await expectJson(await request(`/v1/blobs/${blob}/entries`)),
+          { entries: [], cursor: null },
+        );
+        await expectJson(
+          await write(".hidden/foo..bar.md", "valid dotted path"),
+          201,
+        );
+        assert.equal(
+          await (await request(entryUrl(blob, ".hidden/foo..bar.md"))).text(),
+          "valid dotted path",
+        );
+      } finally {
+        await fixture.stop();
+      }
+    },
+  },
+  {
     name: "entries: invalid paths fail and unknown blobs return problems on every route",
     async run(ctx) {
       const { blob, request, write } = await setup(ctx);
@@ -699,6 +924,64 @@ export const checks = [
         [`/v1/blobs/${unknown}/export`, {}],
       ]) {
         await ctx.expectProblem(await request(path, options), 404, "NOT_FOUND");
+      }
+    },
+  },
+  {
+    name: "entries: destroyed blob IDs reject requests that resolved before deletion",
+    async run(ctx) {
+      const { blob, request, write } = await setup(ctx);
+      await expectJson(await write("old.txt", "old content"), 201);
+      const storage = await localBlobStorage(ctx, blob);
+      if (!storage) return;
+      assert.equal(
+        (await ctx.admin(`/v1/admin/blobs/${blob}`, { method: "DELETE" }))
+          .status,
+        204,
+      );
+      // Restore only the stale registry reference to model a caller that already resolved it.
+      const { name, uid, created_at } = storage.record;
+      await storage.accountQuery(
+        "INSERT INTO blobs (name, uid, created_at) VALUES (?, ?, ?)",
+        [name, uid, created_at],
+      );
+      try {
+        for (const [path, options] of [
+          [entryUrl(blob, "old.txt"), {}],
+          [
+            entryUrl(blob, "new.txt"),
+            {
+              method: "PUT",
+              body: "orphan",
+              headers: { "If-None-Match": "*" },
+            },
+          ],
+          [entryUrl(blob, "old.txt"), { method: "POST", body: "orphan" }],
+          [entryUrl(blob, "old.txt"), { method: "DELETE" }],
+          [`/v1/blobs/${blob}/entries`, {}],
+          [`/v1/blobs/${blob}/search?q=old`, {}],
+          [`/v1/blobs/${blob}/export`, {}],
+        ]) {
+          const error = await ctx.expectProblem(
+            await request(path, options),
+            404,
+            "NOT_FOUND",
+          );
+          assert.equal(error.detail, "Blob not found");
+        }
+        const stats = (
+          await expectJson(await ctx.admin("/v1/admin/blobs"))
+        ).blobs.find((record) => record.name === blob);
+        assert.equal(stats.entries, 0);
+        assert.equal(stats.bytes, 0);
+        assert.deepEqual(
+          await storage.query(
+            "SELECT name FROM sqlite_master WHERE name IN ('entries', 'entry_search', 'schema_migrations')",
+          ),
+          [],
+        );
+      } finally {
+        await storage.accountQuery("DELETE FROM blobs WHERE name = ?", [blob]);
       }
     },
   },

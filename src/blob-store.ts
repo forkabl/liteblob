@@ -16,7 +16,7 @@ import {
 
 type SummaryRow = { [Key in keyof EntrySummary]: EntrySummary[Key] };
 type EntryRow = SummaryRow & { content: string };
-type StoredEntry = EntryRow & { rowid: number; deleted: number };
+type StoredEntry = EntryRow & { id: number; deleted: number };
 type SearchRow = { [Key in keyof SearchHit]: SearchHit[Key] };
 
 const SUMMARY_COLUMNS = "path, version, size, updated_by, updated_at";
@@ -48,9 +48,13 @@ function page<T extends { path: string }>(rows: T[], limit: number) {
 }
 
 export class BlobStore extends DurableObject<Env> {
+  private destroyed = false;
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
+      this.destroyed = ctx.storage.kv.get<boolean>("destroyed") ?? false;
+      if (this.destroyed) return;
       ctx.storage.transactionSync(() => {
         const sql = ctx.storage.sql;
         sql.exec(
@@ -63,7 +67,8 @@ export class BlobStore extends DurableObject<Env> {
           .one();
         if (version < 1) {
           sql.exec(`CREATE TABLE entries (
-            path TEXT PRIMARY KEY,
+            id INTEGER PRIMARY KEY,
+            path TEXT NOT NULL UNIQUE,
             content TEXT NOT NULL,
             deleted INTEGER NOT NULL DEFAULT 0,
             version INTEGER NOT NULL,
@@ -73,7 +78,7 @@ export class BlobStore extends DurableObject<Env> {
             updated_at TEXT NOT NULL
           )`);
           sql.exec(`CREATE VIRTUAL TABLE entry_search USING fts5(
-            path, content, content='entries', content_rowid='rowid', tokenize='unicode61'
+            path, content, content='entries', content_rowid='id', tokenize='unicode61'
           )`);
           sql.exec("INSERT INTO schema_migrations (version) VALUES (1)");
         }
@@ -86,6 +91,7 @@ export class BlobStore extends DurableObject<Env> {
     cursor: string | null,
     limit: number,
   ): Result<EntryPage> {
+    if (this.destroyed) return fail("NOT_FOUND", "Blob not found");
     const decoded = after(cursor);
     if (!decoded.ok) return decoded;
     const inclusive = prefix > decoded.value;
@@ -104,6 +110,7 @@ export class BlobStore extends DurableObject<Env> {
   }
 
   read(path: string): Result<Entry> {
+    if (this.destroyed) return fail("NOT_FOUND", "Blob not found");
     const entry = this.current(path);
     return entry && !entry.deleted
       ? ok({ ...summary(entry), content: entry.content })
@@ -116,6 +123,7 @@ export class BlobStore extends DurableObject<Env> {
     expectedVersion: number,
     by: string,
   ): Result<EntrySummary> {
+    if (this.destroyed) return fail("NOT_FOUND", "Blob not found");
     return this.ctx.storage.transactionSync(() => {
       const current = this.current(path);
       const version = current && !current.deleted ? current.version : 0;
@@ -127,6 +135,7 @@ export class BlobStore extends DurableObject<Env> {
   }
 
   append(path: string, text: string, by: string): Result<EntrySummary> {
+    if (this.destroyed) return fail("NOT_FOUND", "Blob not found");
     return this.ctx.storage.transactionSync(() => {
       const current = this.current(path);
       return this.save(path, (current?.content ?? "") + text, by, current);
@@ -137,6 +146,7 @@ export class BlobStore extends DurableObject<Env> {
     path: string,
     expectedVersion: number | null,
   ): Result<{ path: string }> {
+    if (this.destroyed) return fail("NOT_FOUND", "Blob not found");
     return this.ctx.storage.transactionSync(() => {
       const current = this.current(path);
       if (!current || current.deleted)
@@ -160,6 +170,7 @@ export class BlobStore extends DurableObject<Env> {
   }
 
   search(query: string, limit: number): Result<SearchHit[]> {
+    if (this.destroyed) return fail("NOT_FOUND", "Blob not found");
     const terms = query.replaceAll("\0", " ").trim().split(/\s+/u);
     if (terms.length === 1 && terms[0] === "") {
       return fail("INVALID", "Search query is empty");
@@ -174,7 +185,7 @@ export class BlobStore extends DurableObject<Env> {
             `SELECT entries.path, entries.version,
                snippet(entry_search, -1, '[', ']', '...', 32) AS snippet,
                bm25(entry_search) AS rank
-             FROM entry_search JOIN entries ON entries.rowid = entry_search.rowid
+             FROM entry_search JOIN entries ON entries.id = entry_search.rowid
              WHERE entry_search MATCH ? AND entries.deleted = 0 ORDER BY rank, entries.path LIMIT ?`,
             match,
             limit,
@@ -187,6 +198,7 @@ export class BlobStore extends DurableObject<Env> {
   }
 
   exportPage(cursor: string | null, limit: number): Result<ExportPage> {
+    if (this.destroyed) return fail("NOT_FOUND", "Blob not found");
     const decoded = after(cursor);
     if (!decoded.ok) return decoded;
     const rows = this.ctx.storage.sql.exec<EntryRow>(
@@ -212,6 +224,7 @@ export class BlobStore extends DurableObject<Env> {
   }
 
   stats(): BlobStats {
+    if (this.destroyed) return { entries: 0, bytes: 0 };
     return this.ctx.storage.sql
       .exec<{ entries: number; bytes: number }>(
         "SELECT COUNT(*) AS entries, COALESCE(SUM(size), 0) AS bytes FROM entries WHERE deleted = 0",
@@ -220,13 +233,18 @@ export class BlobStore extends DurableObject<Env> {
   }
 
   async destroy(): Promise<void> {
-    await this.ctx.storage.deleteAll();
+    if (this.destroyed) return;
+    this.destroyed = true;
+    await this.ctx.blockConcurrencyWhile(async () => {
+      await this.ctx.storage.deleteAll();
+      this.ctx.storage.kv.put("destroyed", true);
+    });
   }
 
   private current(path: string): StoredEntry | undefined {
     return this.ctx.storage.sql
       .exec<StoredEntry>(
-        `SELECT rowid, deleted, ${ENTRY_COLUMNS} FROM entries WHERE path = ?`,
+        `SELECT id, deleted, ${ENTRY_COLUMNS} FROM entries WHERE path = ?`,
         path,
       )
       .toArray()[0];
@@ -237,7 +255,7 @@ export class BlobStore extends DurableObject<Env> {
     this.ctx.storage.sql.exec(
       `INSERT INTO entry_search (entry_search, rowid, path, content)
        VALUES ('delete', ?, ?, ?)`,
-      entry.rowid,
+      entry.id,
       entry.path,
       entry.content,
     );
@@ -264,14 +282,14 @@ export class BlobStore extends DurableObject<Env> {
       updated_at: new Date().toISOString(),
     };
     if (current && !current.deleted) this.unindex(current);
-    const { rowid } = this.ctx.storage.sql
-      .exec<{ rowid: number }>(
+    const { id } = this.ctx.storage.sql
+      .exec<{ id: number }>(
         `INSERT INTO entries (path, content, version, size, updated_by, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(path) DO UPDATE SET content = excluded.content, deleted = 0,
            version = excluded.version, size = excluded.size,
            updated_by = excluded.updated_by, updated_at = excluded.updated_at
-         RETURNING rowid`,
+         RETURNING id`,
         path,
         content,
         entry.version,
@@ -283,7 +301,7 @@ export class BlobStore extends DurableObject<Env> {
       .one();
     this.ctx.storage.sql.exec(
       "INSERT INTO entry_search (rowid, path, content) VALUES (?, ?, ?)",
-      rowid,
+      id,
       path,
       content,
     );
