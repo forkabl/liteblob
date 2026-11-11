@@ -1,67 +1,272 @@
 import { DurableObject } from "cloudflare:workers";
-import type {
-  BlobStats,
-  Entry,
-  EntryPage,
-  EntrySummary,
-  ExportPage,
-  Result,
-  SearchHit,
+import {
+  type BlobStats,
+  byteLength,
+  type Entry,
+  type EntryPage,
+  type EntrySummary,
+  type ExportPage,
+  fail,
+  LIMITS,
+  ok,
+  type Result,
+  type SearchHit,
 } from "./contracts";
 
-// One instance per blob. Owner: worker A. Every mutation runs in transactionSync,
-// and FTS rows are written in the same transaction as entries.
-// Inputs (paths, sizes, limits) are validated by the service before they get here,
-// but the DO must still enforce size limits on append, where the result size is only
-// known inside the transaction.
+type SummaryRow = { [Key in keyof EntrySummary]: EntrySummary[Key] };
+type EntryRow = SummaryRow & { content: string };
+type StoredEntry = EntryRow & { rowid: number };
+type SearchRow = { [Key in keyof SearchHit]: SearchHit[Key] };
+
+const SUMMARY_COLUMNS = "path, version, size, updated_by, updated_at";
+const ENTRY_COLUMNS = `${SUMMARY_COLUMNS}, content`;
+
+function summary(entry: EntrySummary): EntrySummary {
+  const { path, version, size, updated_by, updated_at } = entry;
+  return { path, version, size, updated_by, updated_at };
+}
+
+function after(cursor: string | null): string {
+  if (cursor === null) return "";
+  try {
+    return atob(cursor);
+  } catch {
+    return "";
+  }
+}
+
+function page<T extends { path: string }>(rows: T[], limit: number) {
+  const entries = rows.slice(0, limit);
+  const last = entries.at(-1);
+  return {
+    entries,
+    cursor: rows.length > limit && last ? btoa(last.path) : null,
+  };
+}
+
 export class BlobStore extends DurableObject<Env> {
-  list(_prefix: string, _cursor: string | null, _limit: number): EntryPage {
-    throw new Error("not implemented");
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      ctx.storage.transactionSync(() => {
+        const sql = ctx.storage.sql;
+        sql.exec(
+          "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)",
+        );
+        const { version } = sql
+          .exec<{ version: number }>(
+            "SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations",
+          )
+          .one();
+        if (version < 1) {
+          sql.exec(`CREATE TABLE entries (
+            path TEXT PRIMARY KEY,
+            content TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            size INTEGER NOT NULL,
+            updated_by TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          )`);
+          sql.exec(`CREATE VIRTUAL TABLE entry_search USING fts5(
+            path, content, content='entries', content_rowid='rowid', tokenize='unicode61'
+          )`);
+          sql.exec("INSERT INTO schema_migrations (version) VALUES (1)");
+        }
+      });
+    });
   }
 
-  read(_path: string): Result<Entry> {
-    throw new Error("not implemented");
+  list(prefix: string, cursor: string | null, limit: number): EntryPage {
+    const rows = this.ctx.storage.sql
+      .exec<SummaryRow>(
+        `SELECT ${SUMMARY_COLUMNS} FROM entries
+         WHERE path > ? AND substr(path, 1, ?) = ? ORDER BY path LIMIT ?`,
+        after(cursor),
+        prefix.length,
+        prefix,
+        limit + 1,
+      )
+      .toArray();
+    return page(rows, limit);
   }
 
-  // expectedVersion 0 = must not exist. Mismatch = CONFLICT with current_version
-  // (0 when the entry does not exist).
+  read(path: string): Result<Entry> {
+    const entry = this.current(path);
+    return entry
+      ? ok({ ...summary(entry), content: entry.content })
+      : fail("NOT_FOUND", `Entry '${path}' not found`);
+  }
+
   write(
-    _path: string,
-    _content: string,
-    _expectedVersion: number,
-    _by: string,
+    path: string,
+    content: string,
+    expectedVersion: number,
+    by: string,
   ): Result<EntrySummary> {
-    throw new Error("not implemented");
+    return this.ctx.storage.transactionSync(() => {
+      const current = this.current(path);
+      const version = current?.version ?? 0;
+      if (expectedVersion !== version) {
+        return fail("CONFLICT", "Entry version does not match", version);
+      }
+      return this.save(path, content, by, current);
+    });
   }
 
-  // Creates the entry when missing. Never conflicts. TOO_LARGE if the result exceeds the limit.
-  append(_path: string, _text: string, _by: string): Result<EntrySummary> {
-    throw new Error("not implemented");
+  append(path: string, text: string, by: string): Result<EntrySummary> {
+    return this.ctx.storage.transactionSync(() => {
+      const current = this.current(path);
+      return this.save(path, (current?.content ?? "") + text, by, current);
+    });
   }
 
-  // expectedVersion null = unconditional.
   remove(
-    _path: string,
-    _expectedVersion: number | null,
+    path: string,
+    expectedVersion: number | null,
   ): Result<{ path: string }> {
-    throw new Error("not implemented");
+    return this.ctx.storage.transactionSync(() => {
+      const current = this.current(path);
+      if (!current) return fail("NOT_FOUND", `Entry '${path}' not found`);
+      if (expectedVersion !== null && current.version !== expectedVersion) {
+        return fail(
+          "CONFLICT",
+          "Entry version does not match",
+          current.version,
+        );
+      }
+      this.unindex(current);
+      this.ctx.storage.sql.exec("DELETE FROM entries WHERE path = ?", path);
+      return ok({ path });
+    });
   }
 
-  // FTS5 over path and content. A malformed query returns INVALID, never a 500.
-  search(_query: string, _limit: number): Result<SearchHit[]> {
-    throw new Error("not implemented");
+  search(query: string, limit: number): Result<SearchHit[]> {
+    const terms = query.replaceAll("\0", " ").trim().split(/\s+/u);
+    if (terms.length === 1 && terms[0] === "") {
+      return fail("INVALID", "Search query is empty");
+    }
+    const match = terms
+      .map((term) => `"${term.replaceAll('"', '""')}"`)
+      .join(" AND ");
+    try {
+      return ok(
+        this.ctx.storage.sql
+          .exec<SearchRow>(
+            `SELECT entries.path, entries.version,
+               snippet(entry_search, -1, '[', ']', '...', 32) AS snippet,
+               bm25(entry_search) AS rank
+             FROM entry_search JOIN entries ON entries.rowid = entry_search.rowid
+             WHERE entry_search MATCH ? ORDER BY rank, entries.path LIMIT ?`,
+            match,
+            limit,
+          )
+          .toArray(),
+      );
+    } catch {
+      return fail("INVALID", "Search query could not be parsed");
+    }
   }
 
-  exportPage(_cursor: string | null, _limit: number): ExportPage {
-    throw new Error("not implemented");
+  exportPage(cursor: string | null, limit: number): ExportPage {
+    const rows = this.ctx.storage.sql.exec<EntryRow>(
+      `SELECT ${ENTRY_COLUMNS} FROM entries WHERE path > ? ORDER BY path LIMIT ?`,
+      after(cursor),
+      limit + 1,
+    );
+    const entries: Entry[] = [];
+    let bytes = 0;
+    for (const row of rows) {
+      const last = entries.at(-1);
+      // Keep RPC pages comfortably below the 32 MiB serialized message limit.
+      if (
+        last &&
+        (entries.length === limit || bytes + row.size > 4 * LIMITS.entryBytes)
+      ) {
+        return { entries, cursor: btoa(last.path) };
+      }
+      entries.push(row);
+      bytes += row.size;
+    }
+    return { entries, cursor: null };
   }
 
   stats(): BlobStats {
-    throw new Error("not implemented");
+    return this.ctx.storage.sql
+      .exec<{ entries: number; bytes: number }>(
+        "SELECT COUNT(*) AS entries, COALESCE(SUM(size), 0) AS bytes FROM entries",
+      )
+      .one();
   }
 
-  // Wipes all storage (deleteAll). Called after the Account registry row is gone.
   async destroy(): Promise<void> {
-    throw new Error("not implemented");
+    await this.ctx.storage.deleteAll();
+  }
+
+  private current(path: string): StoredEntry | undefined {
+    return this.ctx.storage.sql
+      .exec<StoredEntry>(
+        `SELECT rowid, ${ENTRY_COLUMNS} FROM entries WHERE path = ?`,
+        path,
+      )
+      .toArray()[0];
+  }
+
+  private unindex(entry: StoredEntry): void {
+    // External-content FTS rows must be deleted with their original indexed text.
+    this.ctx.storage.sql.exec(
+      `INSERT INTO entry_search (entry_search, rowid, path, content)
+       VALUES ('delete', ?, ?, ?)`,
+      entry.rowid,
+      entry.path,
+      entry.content,
+    );
+  }
+
+  private save(
+    path: string,
+    content: string,
+    by: string,
+    current: StoredEntry | undefined,
+  ): Result<EntrySummary> {
+    const size = byteLength(content);
+    if (size > LIMITS.entryBytes) {
+      return fail(
+        "TOO_LARGE",
+        `Entries are at most ${LIMITS.entryBytes} bytes`,
+      );
+    }
+    const entry = {
+      path,
+      version: (current?.version ?? 0) + 1,
+      size,
+      updated_by: by,
+      updated_at: new Date().toISOString(),
+    };
+    if (current) this.unindex(current);
+    const { rowid } = this.ctx.storage.sql
+      .exec<{ rowid: number }>(
+        `INSERT INTO entries (path, content, version, size, updated_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(path) DO UPDATE SET content = excluded.content,
+           version = excluded.version, size = excluded.size,
+           updated_by = excluded.updated_by, updated_at = excluded.updated_at
+         RETURNING rowid`,
+        path,
+        content,
+        entry.version,
+        size,
+        by,
+        entry.updated_at,
+        entry.updated_at,
+      )
+      .one();
+    this.ctx.storage.sql.exec(
+      "INSERT INTO entry_search (rowid, path, content) VALUES (?, ?, ?)",
+      rowid,
+      path,
+      content,
+    );
+    return ok(entry);
   }
 }

@@ -1,0 +1,645 @@
+import { assert, unique } from "../lib.mjs";
+
+const MAX_BYTES = 1024 * 1024;
+const entryUrl = (blob, path) => `/v1/blobs/${blob}/entries/${path}`;
+
+async function setup(ctx) {
+  const blob = await ctx.createBlob("entries");
+  const machine = await ctx.addMachine();
+  const request = (path, options = {}) =>
+    ctx.request(path, { ...options, token: machine.token });
+  const write = (path, body, version = 0) =>
+    request(entryUrl(blob, path), {
+      method: "PUT",
+      body,
+      headers:
+        version === 0
+          ? { "If-None-Match": "*" }
+          : { "If-Match": `"${version}"` },
+    });
+  return { blob, machine, request, write };
+}
+
+async function expectJson(response, status = 200) {
+  const text = await response.text();
+  assert.equal(response.status, status, text);
+  return JSON.parse(text);
+}
+
+async function search(request, path, query) {
+  const result = await expectJson(
+    await request(`${path}?q=${encodeURIComponent(query)}`),
+  );
+  return result.hits;
+}
+
+export const checks = [
+  {
+    name: "entries: create, read, replace and delete with HTTP validators",
+    async run(ctx) {
+      const { blob, machine, request, write } = await setup(ctx);
+      const path = "notes/plan.md";
+      const url = entryUrl(blob, path);
+      const created = await write(path, "first plan");
+      assert.equal(created.headers.get("etag"), '"1"');
+      assert.equal(created.headers.get("location"), url);
+      const entry = await expectJson(created, 201);
+      assert.deepEqual(entry, {
+        path,
+        version: 1,
+        size: 10,
+        updated_by: machine.id,
+        updated_at: entry.updated_at,
+      });
+      assert.ok(Number.isFinite(Date.parse(entry.updated_at)));
+      const read = await request(entryUrl(blob, "notes%2Fplan%2Emd"));
+      assert.equal(read.status, 200);
+      assert.equal(
+        read.headers.get("content-type"),
+        "text/plain; charset=utf-8",
+      );
+      assert.equal(read.headers.get("etag"), '"1"');
+      assert.equal(
+        read.headers.get("last-modified"),
+        new Date(entry.updated_at).toUTCString(),
+      );
+      assert.equal(await read.text(), "first plan");
+      for (const header of ['"1"', '"9", W/"1"', "*"]) {
+        const cached = await request(url, {
+          headers: { "If-None-Match": header },
+        });
+        assert.equal(cached.status, 304);
+        assert.equal(cached.headers.get("etag"), '"1"');
+        assert.equal(await cached.text(), "");
+      }
+      assert.equal(
+        (await request(url, { headers: { "If-None-Match": '"9"' } })).status,
+        200,
+      );
+      const replaced = await write(path, "new plan", 1);
+      assert.equal(replaced.headers.get("etag"), '"2"');
+      assert.equal((await expectJson(replaced)).version, 2);
+      assert.equal(await (await request(url)).text(), "new plan");
+      const conflict = await ctx.expectProblem(
+        await request(url, {
+          method: "DELETE",
+          headers: { "If-Match": '"1"' },
+        }),
+        412,
+        "CONFLICT",
+      );
+      assert.equal(conflict.current_version, 2);
+      const removed = await request(url, {
+        method: "DELETE",
+        headers: { "If-Match": '"2"' },
+      });
+      assert.equal(removed.status, 204);
+      assert.equal(await removed.text(), "");
+      await ctx.expectProblem(await request(url), 404, "NOT_FOUND");
+      await ctx.expectProblem(
+        await request(url, { method: "DELETE" }),
+        404,
+        "NOT_FOUND",
+      );
+    },
+  },
+  {
+    name: "entries: required and conflicting write preconditions",
+    async run(ctx) {
+      const { blob, request, write } = await setup(ctx);
+      const url = entryUrl(blob, "preconditions.txt");
+      await ctx.expectProblem(
+        await request(url, { method: "PUT", body: "missing precondition" }),
+        428,
+        "PRECONDITION_REQUIRED",
+      );
+      const missing = await ctx.expectProblem(
+        await write("preconditions.txt", "missing entry", 8),
+        412,
+        "CONFLICT",
+      );
+      assert.equal(missing.current_version, 0);
+      await expectJson(await write("preconditions.txt", "original"), 201);
+      for (const version of [0, 9]) {
+        const conflict = await ctx.expectProblem(
+          await write("preconditions.txt", "lost write", version),
+          412,
+          "CONFLICT",
+        );
+        assert.equal(conflict.current_version, 1);
+      }
+      for (const headers of [
+        { "If-Match": "1" },
+        { "If-Match": 'W/"1"' },
+        { "If-Match": '"9007199254740992"' },
+        { "If-Match": '"1"', "If-None-Match": "*" },
+        { "If-None-Match": '"1"' },
+      ]) {
+        await ctx.expectProblem(
+          await request(url, {
+            method: "PUT",
+            body: "bad precondition",
+            headers,
+          }),
+          400,
+          "INVALID",
+        );
+      }
+      assert.equal(await (await request(url)).text(), "original");
+      assert.equal((await request(url, { method: "DELETE" })).status, 204);
+    },
+  },
+  {
+    name: "entries: append creates entries and preserves exact UTF-8 text",
+    async run(ctx) {
+      const { blob, machine, request } = await setup(ctx);
+      const url = entryUrl(blob, "progress/log.txt");
+      const first = await request(url, { method: "POST", body: "\uFEFFhéllo" });
+      assert.equal(first.headers.get("etag"), '"1"');
+      const created = await expectJson(first);
+      assert.equal(created.size, Buffer.byteLength("\uFEFFhéllo"));
+      assert.equal(created.updated_by, machine.id);
+      const second = await request(url, { method: "POST", body: "世界\n" });
+      assert.equal(second.headers.get("etag"), '"2"');
+      const updated = await expectJson(second);
+      assert.equal(updated.size, Buffer.byteLength("\uFEFFhéllo世界\n"));
+      const bytes = await (await request(url)).arrayBuffer();
+      assert.equal(Buffer.from(bytes).toString("utf8"), "\uFEFFhéllo世界\n");
+      const empty = await request(entryUrl(blob, "empty.txt"), {
+        method: "POST",
+        body: "",
+      });
+      assert.equal((await expectJson(empty)).size, 0);
+    },
+  },
+  {
+    name: "entries: ordered pagination, literal prefixes and opaque cursors",
+    async run(ctx) {
+      const { blob, request, write } = await setup(ctx);
+      const longPrefix = `${"x".repeat(70)}_/`;
+      const paths = [
+        "notes/c.txt",
+        "notes/a.txt",
+        "notes/b.txt",
+        "note_x.txt",
+        "noteax.txt",
+        `${longPrefix}one.txt`,
+        `${longPrefix}two.txt`,
+      ];
+      await Promise.all(
+        paths.map(async (path) => expectJson(await write(path, path), 201)),
+      );
+      const listed = [];
+      let cursor;
+      do {
+        const params = new URLSearchParams({ limit: "2" });
+        if (cursor) params.set("cursor", cursor);
+        const page = await expectJson(
+          await request(`/v1/blobs/${blob}/entries?${params}`),
+        );
+        assert.ok(page.entries.length <= 2);
+        assert.ok(page.entries.every((entry) => !("content" in entry)));
+        listed.push(...page.entries.map((entry) => entry.path));
+        assert.notEqual(page.cursor, cursor);
+        cursor = page.cursor;
+      } while (cursor !== null);
+      assert.deepEqual(listed, [...paths].sort());
+      for (const prefix of ["notes/", "note_", longPrefix]) {
+        const params = new URLSearchParams({ prefix, limit: "1" });
+        const found = [];
+        let more;
+        do {
+          const page = await expectJson(
+            await request(`/v1/blobs/${blob}/entries?${params}`),
+          );
+          found.push(...page.entries.map((entry) => entry.path));
+          more = page.cursor !== null;
+          if (more) params.set("cursor", page.cursor);
+        } while (more);
+        assert.deepEqual(
+          found,
+          paths.filter((path) => path.startsWith(prefix)).sort(),
+        );
+      }
+      const empty = await expectJson(
+        await request(`/v1/blobs/${blob}/entries?prefix=absent/`),
+      );
+      assert.deepEqual(empty, { entries: [], cursor: null });
+      await ctx.expectProblem(
+        await request(`/v1/blobs/${blob}/entries?cursor=%%%`),
+        400,
+        "INVALID",
+      );
+      const blobs = await expectJson(await request("/v1/blobs"));
+      const record = blobs.blobs.find((item) => item.name === blob);
+      assert.deepEqual(Object.keys(record).sort(), ["created_at", "name"]);
+    },
+  },
+  {
+    name: "entries: full-text search, hostile queries and index updates",
+    async run(ctx) {
+      const { blob, request, write } = await setup(ctx);
+      const url = `/v1/blobs/${blob}/search`;
+      await expectJson(
+        await write(
+          "notes/deploy-plan.md",
+          "deploy the release plan foo-bar AND café",
+        ),
+        201,
+      );
+      await expectJson(await write("other.txt", "deploy unrelated"), 201);
+      const hits = await search(request, url, "deploy plan");
+      assert.equal(hits.length, 1);
+      assert.equal(hits[0].path, "notes/deploy-plan.md");
+      assert.equal(hits[0].blob, blob);
+      assert.equal(hits[0].version, 1);
+      assert.equal(typeof hits[0].rank, "number");
+      assert.match(hits[0].snippet, /\[.*\]/);
+      assert.equal((await search(request, url, "foo-bar")).length, 1);
+      assert.equal((await search(request, url, "cafe")).length, 1);
+      for (const hostile of [
+        '"',
+        "-",
+        "*",
+        "AND",
+        "(",
+        'foo"bar',
+        "NEAR(a b)",
+        "\0",
+      ]) {
+        const response = await request(
+          `${url}?q=${encodeURIComponent(hostile)}`,
+        );
+        assert.ok(
+          [200, 400].includes(response.status),
+          `hostile query returned ${response.status}`,
+        );
+        if (response.status === 400)
+          await ctx.expectProblem(response, 400, "INVALID");
+        else assert.ok(Array.isArray((await response.json()).hits));
+      }
+      await ctx.expectProblem(await request(`${url}?q=`), 400, "INVALID");
+      await expectJson(
+        await write("notes/deploy-plan.md", "replacementword", 1),
+      );
+      assert.equal((await search(request, url, "foo-bar")).length, 0);
+      assert.equal(
+        (await search(request, url, "replacementword"))[0].version,
+        2,
+      );
+      await expectJson(
+        await request(entryUrl(blob, "notes/deploy-plan.md"), {
+          method: "POST",
+          body: " appendedword",
+        }),
+      );
+      assert.equal((await search(request, url, "appendedword"))[0].version, 3);
+      assert.equal((await search(request, url, "deploy plan")).length, 1);
+      assert.equal(
+        (
+          await request(entryUrl(blob, "notes/deploy-plan.md"), {
+            method: "DELETE",
+          })
+        ).status,
+        204,
+      );
+      assert.equal((await search(request, url, "replacementword")).length, 0);
+      assert.equal((await search(request, url, "deploy plan")).length, 0);
+    },
+  },
+  {
+    name: "entries: search across blobs and respect global result limits",
+    async run(ctx) {
+      const { blob, request, write } = await setup(ctx);
+      const second = await ctx.createBlob("entries");
+      const term = unique("crossblob").replaceAll("-", "");
+      await expectJson(await write("first.txt", term), 201);
+      await expectJson(
+        await request(entryUrl(second, "second.txt"), {
+          method: "PUT",
+          body: term,
+          headers: { "If-None-Match": "*" },
+        }),
+        201,
+      );
+      const hits = await search(request, "/v1/search", term);
+      assert.deepEqual(
+        hits.map((hit) => hit.blob).sort(),
+        [blob, second].sort(),
+      );
+      assert.equal(
+        (await search(request, `/v1/blobs/${blob}/search`, term)).length,
+        1,
+      );
+      const limited = await expectJson(
+        await request(`/v1/search?q=${term}&limit=1`),
+      );
+      assert.equal(limited.hits.length, 1);
+      for (const query of ['"', "-", "*", "AND", "("]) {
+        assert.ok(Array.isArray(await search(request, "/v1/search", query)));
+      }
+    },
+  },
+  {
+    name: "entries: streamed NDJSON export spans pages and preserves content",
+    async run(ctx) {
+      const { blob, request, write } = await setup(ctx);
+      const url = `/v1/blobs/${blob}/export`;
+      const empty = await request(url);
+      assert.equal(empty.status, 200);
+      assert.equal(await empty.text(), "");
+      const paths = Array.from(
+        { length: 105 },
+        (_, i) => `export/${String(i).padStart(3, "0")}.txt`,
+      );
+      await Promise.all(
+        paths.map(async (path) =>
+          expectJson(await write(path, `line one\n${path}\n"世界"`), 201),
+        ),
+      );
+      const response = await request(url);
+      assert.equal(response.status, 200);
+      assert.equal(
+        response.headers.get("content-type"),
+        "application/x-ndjson",
+      );
+      assert.equal(
+        response.headers.get("content-disposition"),
+        `attachment; filename="${blob}.ndjson"`,
+      );
+      const text = await response.text();
+      assert.ok(text.endsWith("\n"));
+      const entries = text
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      assert.deepEqual(
+        entries.map((entry) => entry.path),
+        paths,
+      );
+      for (const entry of entries) {
+        assert.equal(entry.content, `line one\n${entry.path}\n"世界"`);
+        assert.equal(entry.size, Buffer.byteLength(entry.content));
+        assert.equal(entry.version, 1);
+      }
+    },
+  },
+  {
+    name: "entries: export large blobs without exceeding RPC message limits",
+    async run(ctx) {
+      const { blob, request, write } = await setup(ctx);
+      const body = "x".repeat(MAX_BYTES);
+      const paths = Array.from(
+        { length: 33 },
+        (_, index) => `large/${index}.txt`,
+      );
+      for (const path of paths) await expectJson(await write(path, body), 201);
+      const response = await request(`/v1/blobs/${blob}/export`);
+      assert.equal(response.status, 200);
+      const decoder = new TextDecoder();
+      const found = [];
+      let pending = "";
+      for await (const chunk of response.body) {
+        pending += decoder.decode(chunk, { stream: true });
+        let newline = pending.indexOf("\n");
+        while (newline !== -1) {
+          const entry = JSON.parse(pending.slice(0, newline));
+          assert.equal(entry.content, body);
+          assert.equal(entry.size, MAX_BYTES);
+          found.push(entry.path);
+          pending = pending.slice(newline + 1);
+          newline = pending.indexOf("\n");
+        }
+      }
+      assert.equal(pending + decoder.decode(), "");
+      assert.deepEqual(found, [...paths].sort());
+    },
+  },
+  {
+    name: "entries: simultaneous replacements allow exactly one writer",
+    async run(ctx) {
+      const { blob, request, write } = await setup(ctx);
+      await expectJson(await write("race.txt", "original"), 201);
+      const responses = await Promise.all([
+        write("race.txt", "writer a", 1),
+        write("race.txt", "writer b", 1),
+      ]);
+      assert.deepEqual(
+        responses.map((response) => response.status).sort(),
+        [200, 412],
+      );
+      const failed = responses.find((response) => response.status === 412);
+      assert.equal(
+        (await ctx.expectProblem(failed, 412, "CONFLICT")).current_version,
+        2,
+      );
+      const winner = await expectJson(
+        responses.find((response) => response.status === 200),
+      );
+      assert.equal(winner.version, 2);
+      const read = await request(entryUrl(blob, "race.txt"));
+      assert.equal(read.headers.get("etag"), '"2"');
+      assert.ok(["writer a", "writer b"].includes(await read.text()));
+    },
+  },
+  {
+    name: "entries: fifty simultaneous appends retain every line",
+    async run(ctx) {
+      const { blob, request } = await setup(ctx);
+      const url = entryUrl(blob, "concurrent/log.txt");
+      const lines = Array.from({ length: 50 }, (_, i) => `line-${i}\n`);
+      const results = await Promise.all(
+        lines.map(async (line) =>
+          expectJson(await request(url, { method: "POST", body: line })),
+        ),
+      );
+      assert.deepEqual(
+        results.map((entry) => entry.version).sort((a, b) => a - b),
+        Array.from({ length: 50 }, (_, i) => i + 1),
+      );
+      const read = await request(url);
+      assert.equal(read.headers.get("etag"), '"50"');
+      assert.deepEqual(
+        (await read.text()).trimEnd().split("\n").sort(),
+        lines.map((line) => line.trimEnd()).sort(),
+      );
+    },
+  },
+  {
+    name: "entries: byte limits reject oversized writes and append results atomically",
+    async run(ctx) {
+      const { blob, machine, request, write } = await setup(ctx);
+      await ctx.expectProblem(
+        await write("large.txt", "a".repeat(MAX_BYTES + 1)),
+        413,
+        "TOO_LARGE",
+      );
+      await ctx.expectProblem(
+        await request(entryUrl(blob, "large.txt")),
+        404,
+        "NOT_FOUND",
+      );
+      const body = "é".repeat(MAX_BYTES / 2);
+      assert.equal(
+        (await expectJson(await write("large.txt", body), 201)).size,
+        MAX_BYTES,
+      );
+      await ctx.expectProblem(
+        await request(entryUrl(blob, "large.txt"), {
+          method: "POST",
+          body: "b",
+        }),
+        413,
+        "TOO_LARGE",
+      );
+      const read = await request(entryUrl(blob, "large.txt"));
+      assert.equal(read.headers.get("etag"), '"1"');
+      assert.equal(await read.text(), body);
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array(MAX_BYTES).fill(97));
+          controller.enqueue(new Uint8Array([98]));
+          controller.close();
+        },
+      });
+      const chunked = await fetch(
+        `${ctx.url}${entryUrl(blob, "chunked.txt")}`,
+        {
+          method: "PUT",
+          headers: {
+            Authorization: `Bearer ${machine.token}`,
+            "If-None-Match": "*",
+          },
+          body: stream,
+          duplex: "half",
+        },
+      );
+      await ctx.expectProblem(chunked, 413, "TOO_LARGE");
+    },
+  },
+  {
+    name: "entries: reject oversized declared bodies before decoding and reject invalid UTF-8",
+    async run(ctx) {
+      const { blob, request, write } = await setup(ctx);
+      await ctx.expectProblem(
+        await write("declared.txt", new Uint8Array(MAX_BYTES + 1).fill(0xff)),
+        413,
+        "TOO_LARGE",
+      );
+      for (const bytes of [[0xff], [0xc3], [0xc0, 0xaf], [0xed, 0xa0, 0x80]]) {
+        await ctx.expectProblem(
+          await write("utf8.txt", new Uint8Array(bytes)),
+          400,
+          "INVALID",
+        );
+        await ctx.expectProblem(
+          await request(entryUrl(blob, "utf8.txt"), {
+            method: "POST",
+            body: new Uint8Array(bytes),
+          }),
+          400,
+          "INVALID",
+        );
+      }
+      await ctx.expectProblem(
+        await request(entryUrl(blob, "utf8.txt")),
+        404,
+        "NOT_FOUND",
+      );
+    },
+  },
+  {
+    name: "entries: invalid paths fail and unknown blobs return problems on every route",
+    async run(ctx) {
+      const { blob, request, write } = await setup(ctx);
+      for (const path of [
+        "",
+        "a//b",
+        "a/",
+        "%2Fleading",
+        "%2E%2E%2Fsecret",
+        "a%2F.%2Fb",
+        "a%20b",
+        "caf%C3%A9",
+        "bad%",
+        "%252F",
+        "a".repeat(513),
+      ]) {
+        await ctx.expectProblem(await write(path, "invalid"), 400, "INVALID");
+        await ctx.expectProblem(
+          await request(entryUrl(blob, path)),
+          400,
+          "INVALID",
+        );
+      }
+      assert.equal(
+        (await expectJson(await write("a".repeat(512), "valid"), 201)).version,
+        1,
+      );
+      const unknown = unique("missing");
+      for (const [path, options] of [
+        [`/v1/blobs/${unknown}/entries`, {}],
+        [entryUrl(unknown, "entry.txt"), {}],
+        [
+          entryUrl(unknown, "entry.txt"),
+          { method: "PUT", body: "text", headers: { "If-None-Match": "*" } },
+        ],
+        [entryUrl(unknown, "entry.txt"), { method: "POST", body: "text" }],
+        [entryUrl(unknown, "entry.txt"), { method: "DELETE" }],
+        [`/v1/blobs/${unknown}/search?q=word`, {}],
+        [`/v1/blobs/${unknown}/export`, {}],
+      ]) {
+        await ctx.expectProblem(await request(path, options), 404, "NOT_FOUND");
+      }
+    },
+  },
+  {
+    name: "entries: deleting and re-creating a blob clears entries, search and statistics",
+    async run(ctx) {
+      const { blob, request, write } = await setup(ctx);
+      await expectJson(await write("old.txt", "oldsearchterm"), 201);
+      const before = await expectJson(await ctx.admin("/v1/admin/blobs"));
+      const stats = before.blobs.find((item) => item.name === blob);
+      assert.equal(stats.entries, 1);
+      assert.equal(stats.bytes, Buffer.byteLength("oldsearchterm"));
+      assert.equal(
+        (await ctx.admin(`/v1/admin/blobs/${blob}`, { method: "DELETE" }))
+          .status,
+        204,
+      );
+      await ctx.expectProblem(
+        await request(entryUrl(blob, "old.txt")),
+        404,
+        "NOT_FOUND",
+      );
+      await expectJson(
+        await ctx.admin("/v1/admin/blobs", {
+          method: "POST",
+          json: { name: blob },
+        }),
+        201,
+      );
+      assert.deepEqual(
+        await expectJson(await request(`/v1/blobs/${blob}/entries`)),
+        { entries: [], cursor: null },
+      );
+      assert.equal(
+        (await search(request, `/v1/blobs/${blob}/search`, "oldsearchterm"))
+          .length,
+        0,
+      );
+      assert.equal(
+        await (await request(`/v1/blobs/${blob}/export`)).text(),
+        "",
+      );
+      const after = await expectJson(await ctx.admin("/v1/admin/blobs"));
+      const empty = after.blobs.find((item) => item.name === blob);
+      assert.equal(empty.entries, 0);
+      assert.equal(empty.bytes, 0);
+      assert.equal(
+        (await expectJson(await write("old.txt", "fresh"), 201)).version,
+        1,
+      );
+    },
+  },
+];
