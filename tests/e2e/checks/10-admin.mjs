@@ -1,16 +1,5 @@
 import { assert, unique } from "../lib.mjs";
 
-async function machineRoutesReady(ctx) {
-  const response = await ctx.request("/v1/blobs");
-  if (response.status !== 404) return true;
-  const body = await response.json();
-  assert.equal(body.detail, "No such route");
-  console.log(
-    "     pending worker A: machine routes, blob stats and destruction",
-  );
-  return false;
-}
-
 export const checks = [
   {
     name: "admin: require admin credentials and reject machine tokens",
@@ -29,13 +18,11 @@ export const checks = [
         401,
         "UNAUTHORIZED",
       );
-      if (await machineRoutesReady(ctx)) {
-        await ctx.expectProblem(
-          await ctx.request("/v1/blobs", { token: ctx.adminSecret }),
-          401,
-          "UNAUTHORIZED",
-        );
-      }
+      await ctx.expectProblem(
+        await ctx.request("/v1/blobs", { token: ctx.adminSecret }),
+        401,
+        "UNAUTHORIZED",
+      );
     },
   },
   {
@@ -64,7 +51,7 @@ export const checks = [
         404,
         "NOT_FOUND",
       );
-      if (!(await machineRoutesReady(ctx))) return;
+
       const response = await ctx.admin("/v1/admin/blobs");
       assert.equal(response.status, 200);
       const { blobs } = await response.json();
@@ -135,19 +122,17 @@ export const checks = [
       );
       assert.equal(machine.label, label);
       assert.equal(machine.last_used_at, null);
-      const ready = await machineRoutesReady(ctx);
-      if (ready) {
-        assert.equal((await ctx.request("/v1/blobs", { token })).status, 200);
-        const used = (
-          await (await ctx.admin("/v1/admin/machines")).json()
-        ).machines.find((machine) => machine.id === id);
-        assert.ok(Number.isFinite(Date.parse(used.last_used_at)));
-        assert.equal((await ctx.request("/v1/blobs", { token })).status, 200);
-        const again = (
-          await (await ctx.admin("/v1/admin/machines")).json()
-        ).machines.find((machine) => machine.id === id);
-        assert.equal(again.last_used_at, used.last_used_at);
-      }
+
+      assert.equal((await ctx.request("/v1/blobs", { token })).status, 200);
+      const used = (
+        await (await ctx.admin("/v1/admin/machines")).json()
+      ).machines.find((machine) => machine.id === id);
+      assert.ok(Number.isFinite(Date.parse(used.last_used_at)));
+      assert.equal((await ctx.request("/v1/blobs", { token })).status, 200);
+      const again = (
+        await (await ctx.admin("/v1/admin/machines")).json()
+      ).machines.find((machine) => machine.id === id);
+      assert.equal(again.last_used_at, used.last_used_at);
       assert.equal(
         (await ctx.admin(`/v1/admin/machines/${id}`, { method: "DELETE" }))
           .status,
@@ -163,18 +148,16 @@ export const checks = [
           (machine) => machine.id === id,
         ),
       );
-      if (ready)
-        await ctx.expectProblem(
-          await ctx.request("/v1/blobs", { token }),
-          401,
-          "UNAUTHORIZED",
-        );
+      await ctx.expectProblem(
+        await ctx.request("/v1/blobs", { token }),
+        401,
+        "UNAUTHORIZED",
+      );
     },
   },
   {
     name: "admin: malformed, unknown and incorrect machine tokens are unauthorized",
     async run(ctx) {
-      if (!(await machineRoutesReady(ctx))) return;
       const { token } = await ctx.addMachine();
       const wrongSecret = `${token.slice(0, -1)}${token.endsWith("A") ? "B" : "A"}`;
       for (const candidate of [
@@ -205,3 +188,154 @@ export const checks = [
     },
   },
 ];
+
+const basicAuth = (ctx) =>
+  `Basic ${Buffer.from(`owner:${ctx.adminSecret}`).toString("base64")}`;
+async function consoleRequest(
+  ctx,
+  path = "/admin",
+  { method = "GET", form, origin = ctx.url, headers = {} } = {},
+) {
+  return fetch(`${ctx.url}${path}`, {
+    method,
+    redirect: "manual",
+    headers: {
+      Authorization: basicAuth(ctx),
+      ...(method === "POST" && origin !== null ? { Origin: origin } : {}),
+      ...headers,
+    },
+    ...(form ? { body: new URLSearchParams(form) } : {}),
+  });
+}
+
+checks.push(
+  {
+    name: "console: require Basic auth and set security headers",
+    async run(ctx) {
+      for (const headers of [
+        {},
+        { Authorization: "Basic YmFkOmJhZA==" },
+        { Authorization: `Bearer ${ctx.adminSecret}` },
+      ]) {
+        const response = await ctx.request("/admin", { headers });
+        assert.equal(response.status, 401);
+        assert.equal(
+          response.headers.get("www-authenticate"),
+          'Basic realm="Liteblob admin", charset="UTF-8"',
+        );
+        assert.equal(response.headers.get("cache-control"), "no-store");
+        assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+        assert.equal(
+          response.headers.get("content-security-policy"),
+          "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+        );
+      }
+      const response = await consoleRequest(ctx);
+
+      assert.equal(response.status, 200);
+      const html = await response.text();
+      assert.match(html, /<table>/);
+      assert.match(html, /name="name"/);
+      assert.match(html, /name="label"/);
+      assert.ok(!html.includes("<script"));
+    },
+  },
+  {
+    name: "console: reject cross-origin writes and accept same-origin fetch metadata",
+    async run(ctx) {
+      for (const origin of [
+        null,
+        "null",
+        "https://example.invalid",
+        `${ctx.url}.invalid`,
+      ]) {
+        const response = await consoleRequest(ctx, "/admin/machines", {
+          method: "POST",
+          origin,
+          form: { label: "blocked" },
+        });
+        assert.equal(response.status, 403);
+      }
+      const response = await consoleRequest(ctx, "/admin/machines", {
+        method: "POST",
+        origin: null,
+        headers: { "Sec-Fetch-Site": "same-origin" },
+        form: { label: unique("metadata") },
+      });
+      assert.equal(response.status, 200);
+      assert.match(
+        await response.text(),
+        /Copy this now, it will not be shown again/,
+      );
+    },
+  },
+  {
+    name: "console: create and confirm deletion through forms",
+    async run(ctx) {
+      const name = unique("console");
+      const created = await consoleRequest(ctx, "/admin/blobs", {
+        method: "POST",
+        form: { name },
+      });
+      assert.equal(created.status, 303);
+      assert.equal(created.headers.get("location"), "/admin");
+      const refused = await consoleRequest(ctx, `/admin/blobs/${name}/delete`, {
+        method: "POST",
+        form: { confirmation: "wrong" },
+      });
+      assert.equal(refused.headers.get("cache-control"), "no-store");
+      assert.equal(refused.headers.get("referrer-policy"), "no-referrer");
+      await ctx.expectProblem(refused, 400, "INVALID");
+
+      const html = await (await consoleRequest(ctx)).text();
+      assert.ok(html.includes(name));
+      assert.match(html, /name="confirmation"/);
+      const deleted = await consoleRequest(ctx, `/admin/blobs/${name}/delete`, {
+        method: "POST",
+        form: { confirmation: name },
+      });
+      assert.equal(deleted.status, 303);
+      assert.equal(deleted.headers.get("location"), "/admin");
+      assert.ok(!(await (await consoleRequest(ctx)).text()).includes(name));
+    },
+  },
+  {
+    name: "console: show a machine token once, escape labels and revoke access",
+    async run(ctx) {
+      const label = `<img src=x onerror='x'>${unique("m")}`;
+      const response = await consoleRequest(ctx, "/admin/machines", {
+        method: "POST",
+        form: { label },
+      });
+      assert.equal(response.status, 200);
+      const result = await response.text();
+      assert.match(result, /Copy this now, it will not be shown again/);
+      assert.ok(!result.includes(label));
+      assert.ok(result.includes("&lt;img src=x onerror=&#39;x&#39;&gt;"));
+      const token = result.match(/lb_[0-9a-f]{16}_[A-Za-z0-9_-]{43}/)?.[0];
+      assert.ok(token, "result includes the one-time machine token");
+      const id = token.split("_")[1];
+
+      const listing = await (await consoleRequest(ctx)).text();
+      assert.ok(!listing.includes(token));
+      assert.ok(!listing.includes(label));
+      assert.ok(listing.includes("&lt;img src=x onerror=&#39;x&#39;&gt;"));
+      assert.equal((await ctx.request("/v1/blobs", { token })).status, 200);
+      const revoked = await consoleRequest(
+        ctx,
+        `/admin/machines/${id}/revoke`,
+        { method: "POST", form: {} },
+      );
+      assert.equal(revoked.status, 303);
+      assert.equal(revoked.headers.get("location"), "/admin");
+      const machines = (await (await ctx.admin("/v1/admin/machines")).json())
+        .machines;
+      assert.ok(!machines.some((machine) => machine.id === id));
+      await ctx.expectProblem(
+        await ctx.request("/v1/blobs", { token }),
+        401,
+        "UNAUTHORIZED",
+      );
+    },
+  },
+);
