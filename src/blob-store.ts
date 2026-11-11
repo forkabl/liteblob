@@ -16,7 +16,7 @@ import {
 
 type SummaryRow = { [Key in keyof EntrySummary]: EntrySummary[Key] };
 type EntryRow = SummaryRow & { content: string };
-type StoredEntry = EntryRow & { rowid: number };
+type StoredEntry = EntryRow & { rowid: number; deleted: number };
 type SearchRow = { [Key in keyof SearchHit]: SearchHit[Key] };
 
 const SUMMARY_COLUMNS = "path, version, size, updated_by, updated_at";
@@ -65,6 +65,7 @@ export class BlobStore extends DurableObject<Env> {
           sql.exec(`CREATE TABLE entries (
             path TEXT PRIMARY KEY,
             content TEXT NOT NULL,
+            deleted INTEGER NOT NULL DEFAULT 0,
             version INTEGER NOT NULL,
             size INTEGER NOT NULL,
             updated_by TEXT NOT NULL,
@@ -92,7 +93,8 @@ export class BlobStore extends DurableObject<Env> {
     const rows = this.ctx.storage.sql
       .exec<SummaryRow>(
         `SELECT ${SUMMARY_COLUMNS} FROM entries
-         WHERE path ${inclusive ? ">=" : ">"} ? AND path < ? ORDER BY path LIMIT ?`,
+         WHERE path ${inclusive ? ">=" : ">"} ? AND path < ? AND deleted = 0
+         ORDER BY path LIMIT ?`,
         start,
         `${prefix}~`,
         limit + 1,
@@ -103,7 +105,7 @@ export class BlobStore extends DurableObject<Env> {
 
   read(path: string): Result<Entry> {
     const entry = this.current(path);
-    return entry
+    return entry && !entry.deleted
       ? ok({ ...summary(entry), content: entry.content })
       : fail("NOT_FOUND", `Entry '${path}' not found`);
   }
@@ -116,7 +118,7 @@ export class BlobStore extends DurableObject<Env> {
   ): Result<EntrySummary> {
     return this.ctx.storage.transactionSync(() => {
       const current = this.current(path);
-      const version = current?.version ?? 0;
+      const version = current && !current.deleted ? current.version : 0;
       if (expectedVersion !== version) {
         return fail("CONFLICT", "Entry version does not match", version);
       }
@@ -137,7 +139,8 @@ export class BlobStore extends DurableObject<Env> {
   ): Result<{ path: string }> {
     return this.ctx.storage.transactionSync(() => {
       const current = this.current(path);
-      if (!current) return fail("NOT_FOUND", `Entry '${path}' not found`);
+      if (!current || current.deleted)
+        return fail("NOT_FOUND", `Entry '${path}' not found`);
       if (expectedVersion !== null && current.version !== expectedVersion) {
         return fail(
           "CONFLICT",
@@ -146,7 +149,12 @@ export class BlobStore extends DurableObject<Env> {
         );
       }
       this.unindex(current);
-      this.ctx.storage.sql.exec("DELETE FROM entries WHERE path = ?", path);
+      this.ctx.storage.sql.exec(
+        `UPDATE entries SET deleted = 1, content = '', size = 0,
+           version = version + 1, updated_at = ? WHERE path = ?`,
+        new Date().toISOString(),
+        path,
+      );
       return ok({ path });
     });
   }
@@ -167,7 +175,7 @@ export class BlobStore extends DurableObject<Env> {
                snippet(entry_search, -1, '[', ']', '...', 32) AS snippet,
                bm25(entry_search) AS rank
              FROM entry_search JOIN entries ON entries.rowid = entry_search.rowid
-             WHERE entry_search MATCH ? ORDER BY rank, entries.path LIMIT ?`,
+             WHERE entry_search MATCH ? AND entries.deleted = 0 ORDER BY rank, entries.path LIMIT ?`,
             match,
             limit,
           )
@@ -182,7 +190,7 @@ export class BlobStore extends DurableObject<Env> {
     const decoded = after(cursor);
     if (!decoded.ok) return decoded;
     const rows = this.ctx.storage.sql.exec<EntryRow>(
-      `SELECT ${ENTRY_COLUMNS} FROM entries WHERE path > ? ORDER BY path LIMIT ?`,
+      `SELECT ${ENTRY_COLUMNS} FROM entries WHERE path > ? AND deleted = 0 ORDER BY path LIMIT ?`,
       decoded.value,
       limit + 1,
     );
@@ -206,7 +214,7 @@ export class BlobStore extends DurableObject<Env> {
   stats(): BlobStats {
     return this.ctx.storage.sql
       .exec<{ entries: number; bytes: number }>(
-        "SELECT COUNT(*) AS entries, COALESCE(SUM(size), 0) AS bytes FROM entries",
+        "SELECT COUNT(*) AS entries, COALESCE(SUM(size), 0) AS bytes FROM entries WHERE deleted = 0",
       )
       .one();
   }
@@ -218,7 +226,7 @@ export class BlobStore extends DurableObject<Env> {
   private current(path: string): StoredEntry | undefined {
     return this.ctx.storage.sql
       .exec<StoredEntry>(
-        `SELECT rowid, ${ENTRY_COLUMNS} FROM entries WHERE path = ?`,
+        `SELECT rowid, deleted, ${ENTRY_COLUMNS} FROM entries WHERE path = ?`,
         path,
       )
       .toArray()[0];
@@ -255,12 +263,12 @@ export class BlobStore extends DurableObject<Env> {
       updated_by: by,
       updated_at: new Date().toISOString(),
     };
-    if (current) this.unindex(current);
+    if (current && !current.deleted) this.unindex(current);
     const { rowid } = this.ctx.storage.sql
       .exec<{ rowid: number }>(
         `INSERT INTO entries (path, content, version, size, updated_by, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(path) DO UPDATE SET content = excluded.content,
+         ON CONFLICT(path) DO UPDATE SET content = excluded.content, deleted = 0,
            version = excluded.version, size = excluded.size,
            updated_by = excluded.updated_by, updated_at = excluded.updated_at
          RETURNING rowid`,

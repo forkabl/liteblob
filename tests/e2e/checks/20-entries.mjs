@@ -108,6 +108,64 @@ export const checks = [
     },
   },
   {
+    name: "entries: versions never repeat after deletion and recreation",
+    async run(ctx) {
+      const { blob, request, write } = await setup(ctx);
+      const url = entryUrl(blob, "plan.md");
+      await expectJson(await write("plan.md", "originalsearchterm"), 201);
+      const staleTag = (await request(url)).headers.get("etag");
+      assert.equal((await request(url, { method: "DELETE" })).status, 204);
+      await ctx.expectProblem(await request(url), 404, "NOT_FOUND");
+      const staleMissing = await ctx.expectProblem(
+        await write("plan.md", "stale while deleted", 1),
+        412,
+        "CONFLICT",
+      );
+      assert.equal(staleMissing.current_version, 0);
+      assert.deepEqual(
+        await expectJson(await request(`/v1/blobs/${blob}/entries`)),
+        { entries: [], cursor: null },
+      );
+      assert.deepEqual(
+        await search(request, `/v1/blobs/${blob}/search`, "originalsearchterm"),
+        [],
+      );
+      assert.equal(
+        await (await request(`/v1/blobs/${blob}/export`)).text(),
+        "",
+      );
+      const stats = (
+        await expectJson(await ctx.admin("/v1/admin/blobs"))
+      ).blobs.find((item) => item.name === blob);
+      assert.equal(stats.entries, 0);
+      assert.equal(stats.bytes, 0);
+      const recreated = await expectJson(
+        await write("plan.md", "new owner content"),
+        201,
+      );
+      assert.equal(recreated.version, 3);
+      for (const method of ["PUT", "DELETE"]) {
+        const conflict = await ctx.expectProblem(
+          await request(url, {
+            method,
+            headers: { "If-Match": staleTag },
+            ...(method === "PUT" ? { body: "stale overwrite" } : {}),
+          }),
+          412,
+          "CONFLICT",
+        );
+        assert.equal(conflict.current_version, 3);
+      }
+      assert.equal(await (await request(url)).text(), "new owner content");
+      assert.equal((await request(url, { method: "DELETE" })).status, 204);
+      const appended = await expectJson(
+        await request(url, { method: "POST", body: "recreated by append" }),
+      );
+      assert.equal(appended.version, 5);
+      assert.equal(await (await request(url)).text(), "recreated by append");
+    },
+  },
+  {
     name: "entries: required and conflicting write preconditions",
     async run(ctx) {
       const { blob, request, write } = await setup(ctx);
