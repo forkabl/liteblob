@@ -41,6 +41,7 @@ section+section{margin-top:40px}
 h1{margin:0 0 8px;font-size:20px;font-weight:500;letter-spacing:-.02em}
 h2{margin:0 0 12px;color:var(--muted);font:500 11px var(--mono);letter-spacing:.14em;text-transform:uppercase}
 p{margin:0;color:var(--text)}
+h1,p{overflow-wrap:anywhere}
 .add{display:flex;margin-bottom:12px}
 input{flex:1;min-width:0;height:36px;margin:0;padding:0 10px;border:1px solid var(--line);border-radius:0;background:#fff;color:var(--fg);font:inherit}
 input::placeholder{color:#a1a1aa}
@@ -57,8 +58,8 @@ li{display:flex;align-items:center;gap:16px;min-height:44px;padding:8px 0;border
 .name{min-width:0;overflow-wrap:anywhere}
 .blob{font:13px var(--mono)}
 h1 .blob{font-family:var(--mono);font-size:.9em;letter-spacing:0}
-.meta{margin-left:auto;color:var(--muted);font-size:13px;white-space:nowrap}
-.meta code{font:12px var(--mono)}
+.meta{min-width:0;margin-left:auto;color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+.meta code{font:12px var(--mono);white-space:nowrap}
 .links{display:flex;gap:14px}
 .link,.remove{font-size:13px;text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:3px}
 .link:hover{text-decoration-color:currentColor}
@@ -70,7 +71,7 @@ h1 .blob{font-family:var(--mono);font-size:.9em;letter-spacing:0}
 .command{margin:16px 0 0;padding:12px 14px;border:1px solid var(--line);background:var(--soft);font:13px/1.6 var(--mono);white-space:pre-wrap;word-break:break-all;user-select:all}
 .note{margin-top:8px;color:var(--muted);font-size:13px}
 .note code{font:12px var(--mono)}
-@media(max-width:560px){.bar{padding:0 16px}main{padding:24px 16px 48px}li{flex-wrap:wrap;gap:4px 12px}.meta{margin-left:0;order:3;flex-basis:100%}.links{margin-left:auto}}
+@media(max-width:560px){.bar{padding:0 16px}main{padding:24px 16px 48px}li{flex-wrap:wrap;gap:4px 12px}.meta{margin-left:0;order:3;flex-basis:100%}.links,.meta+.remove{margin-left:auto}}
 `;
 
 function page(title: string, host: string, content: string): string {
