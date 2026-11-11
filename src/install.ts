@@ -72,9 +72,15 @@ main() {
   }
   configured=0
   if command -v claude >/dev/null 2>&1; then
-    claude mcp remove --scope user "$server" </dev/null >/dev/null 2>"$errors" || :
+    claude_removed=0
+    if claude mcp remove --scope user "$server" </dev/null >/dev/null 2>"$errors"; then
+      claude_removed=1
+    fi
     if ! claude mcp add --scope user --transport http "$server" "$origin/mcp" --header "Authorization: Bearer $token" </dev/null >/dev/null 2>"$errors"; then
       cli_error "Could not configure $server in Claude Code:"
+      if [ "$claude_removed" -eq 1 ]; then
+        printf 'The previous %s entry was removed; fix the error above and re-run this command\\n' "$server" >&2
+      fi
       manual
       return 1
     fi

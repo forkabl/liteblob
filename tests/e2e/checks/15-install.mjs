@@ -432,7 +432,8 @@ checks.push(
   {
     name: "install: report CLI reasons, redact the token and roll back Codex failures",
     async run(ctx) {
-      const { token } = await connect(ctx);
+      const { blob, token } = await connect(ctx);
+      const server = `liteblob-${blob}`;
       const other = await connect(ctx);
       for (const failure of ["claude:add", "codex:remove", "codex:get"]) {
         const test = await fixture(ctx);
@@ -443,12 +444,29 @@ checks.push(
           const config = join(test.env.CODEX_HOME, "config.toml");
           const before = '[mcp_servers.other]\ncommand = "echo"\n';
           await writeFile(config, before);
+          if (failure === "claude:add") {
+            await writeFile(
+              join(test.home, "claude-servers.json"),
+              JSON.stringify({
+                [server]: { url: "https://previous.invalid/mcp" },
+              }),
+            );
+          }
           const result = await test.execute(token);
           assert.notEqual(result.code, 0);
           assert.match(result.stderr, /permission denied/);
           assert.ok(!result.stderr.includes(token));
           assert.ok(!result.stderr.includes(other.token));
           assert.ok(!result.stdout.includes(token));
+          if (failure === "claude:add") {
+            assert.deepEqual(Object.keys(await test.claudeServers()), []);
+            assert.ok(
+              result.stderr.includes(
+                `The previous ${server} entry was removed; fix the error above and re-run this command`,
+              ),
+              "explain that the previous Claude entry was removed",
+            );
+          }
           assert.equal(await readFile(config, "utf8"), before);
           assert.match(result.stdout, /Manual setup/);
           assert.deepEqual(await readdir(test.env.TMPDIR), []);
