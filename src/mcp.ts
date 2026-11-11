@@ -5,6 +5,8 @@ import {
   type CallToolResult,
   createMcpHandler,
   McpServer,
+  type StandardSchemaWithJSON,
+  type ToolAnnotations,
 } from "@modelcontextprotocol/server";
 import { Hono } from "hono";
 import { z } from "zod";
@@ -22,12 +24,13 @@ const path = z
   .describe("Entry path, for example notes/plan.md or state/progress.json");
 const expectedVersion = z.number().int().min(0);
 
-const READ = { readOnlyHint: true, openWorldHint: false } as const;
-const WRITE = {
+const READ: ToolAnnotations = { readOnlyHint: true, openWorldHint: false };
+const ADD: ToolAnnotations = {
   readOnlyHint: false,
   destructiveHint: false,
   openWorldHint: false,
-} as const;
+};
+const REPLACE: ToolAnnotations = { ...ADD, destructiveHint: true };
 
 /** Drops undefined properties, for options typed with exactOptionalPropertyTypes. */
 function defined<T extends object>(
@@ -49,10 +52,50 @@ function result(
   };
 }
 
-/** Runs a tool body. Domain errors become tool results the agent can act on. */
-async function run(body: () => Promise<object>): Promise<CallToolResult> {
+type Checked<T> = { ok: true; value: T } | { ok: false; message: string };
+
+/**
+ * Advertises a Zod schema in tools/list but hands invalid input to the tool,
+ * so schema violations get the same structured INVALID error as the service's
+ * own checks. The SDK would otherwise answer with a text-only message.
+ */
+function checked<S extends z.ZodType>(
+  schema: S,
+): StandardSchemaWithJSON<z.input<S>, Checked<z.output<S>>> {
+  return {
+    "~standard": {
+      version: 1,
+      vendor: "liteblob",
+      jsonSchema: schema["~standard"].jsonSchema,
+      validate(value) {
+        const parsed = schema.safeParse(value);
+        return {
+          value: parsed.success
+            ? { ok: true, value: parsed.data }
+            : {
+                ok: false,
+                message: parsed.error.issues
+                  .map((issue) =>
+                    issue.path.length === 0
+                      ? issue.message
+                      : `${issue.path.join(".")}: ${issue.message}`,
+                  )
+                  .join("; "),
+              },
+        };
+      },
+    },
+  };
+}
+
+/** Runs a tool body. Invalid input and domain errors become tool results the agent can act on. */
+async function run<T>(
+  input: Checked<T>,
+  body: (args: T) => Promise<object>,
+): Promise<CallToolResult> {
   try {
-    return result((await body()) as Record<string, unknown>);
+    if (!input.ok) throw new LiteblobError("INVALID", input.message);
+    return result((await body(input.value)) as Record<string, unknown>);
   } catch (error) {
     if (error instanceof LiteblobError)
       return result({ error: error.body }, true);
@@ -66,25 +109,43 @@ function liteblobServer(session: MachineSession): McpServer {
     { name: "liteblob", version: "0.1.0" },
     { instructions: INSTRUCTIONS },
   );
+  const tool = <S extends z.ZodType>(
+    name: string,
+    config: {
+      title: string;
+      description: string;
+      input: S;
+      annotations: ToolAnnotations;
+    },
+    body: (args: z.output<S>) => Promise<object>,
+  ) => {
+    const { input, ...rest } = config;
+    server.registerTool(
+      name,
+      { ...rest, inputSchema: checked(input) },
+      (args) => run(args, body),
+    );
+  };
 
-  server.registerTool(
+  tool(
     "list_blobs",
     {
       title: "List blobs",
       description:
         "List the blobs you can use. Every other tool takes one of these names as `blob`.",
+      input: z.object({}),
       annotations: READ,
     },
-    () => run(async () => ({ blobs: await session.listBlobs() })),
+    async () => ({ blobs: await session.listBlobs() }),
   );
 
-  server.registerTool(
+  tool(
     "list_entries",
     {
       title: "List entries",
       description:
         "List entries in a blob by path, with version, size and last update. Filter with `prefix` (for example `notes/`). If the result has a non-null `cursor`, pass it back to get the next page.",
-      inputSchema: z.object({
+      input: z.object({
         blob,
         prefix: z.string().optional().describe("Only paths starting with this"),
         cursor: z.string().optional().describe("Cursor from the previous page"),
@@ -92,28 +153,28 @@ function liteblobServer(session: MachineSession): McpServer {
       }),
       annotations: READ,
     },
-    ({ blob, ...options }) => run(() => session.list(blob, defined(options))),
+    ({ blob, ...options }) => session.list(blob, defined(options)),
   );
 
-  server.registerTool(
+  tool(
     "read_entry",
     {
       title: "Read entry",
       description:
         "Read one entry's content and version. Pass that `version` as `expected_version` when you write or delete it.",
-      inputSchema: z.object({ blob, path }),
+      input: z.object({ blob, path }),
       annotations: READ,
     },
-    ({ blob, path }) => run(() => session.read(blob, path)),
+    ({ blob, path }) => session.read(blob, path),
   );
 
-  server.registerTool(
+  tool(
     "write_entry",
     {
       title: "Write entry",
       description:
         "Create or replace an entry's full content. `expected_version` is the `version` you last read, or 0 to create a new entry. If the entry changed since, this fails with CONFLICT and `current_version`: re-read, merge your change, and retry. For logs and progress notes, use append_entry instead.",
-      inputSchema: z.object({
+      input: z.object({
         blob,
         path,
         content: z.string().describe("The complete new content (UTF-8 text)"),
@@ -121,64 +182,63 @@ function liteblobServer(session: MachineSession): McpServer {
           "The version you read, or 0 to create",
         ),
       }),
-      annotations: WRITE,
+      annotations: REPLACE,
     },
     ({ blob, path, content, expected_version }) =>
-      run(() => session.write(blob, path, content, expected_version)),
+      session.write(blob, path, content, expected_version),
   );
 
-  server.registerTool(
+  tool(
     "append_entry",
     {
       title: "Append to entry",
       description:
         "Append text to the end of an entry, creating it if missing. Never conflicts, so use it for logs and progress notes. Text is added as is: end it with a newline to keep one note per line.",
-      inputSchema: z.object({
+      input: z.object({
         blob,
         path,
         content: z.string().describe("Text to append"),
       }),
-      annotations: WRITE,
+      annotations: ADD,
     },
-    ({ blob, path, content }) => run(() => session.append(blob, path, content)),
+    ({ blob, path, content }) => session.append(blob, path, content),
   );
 
-  server.registerTool(
+  tool(
     "delete_entry",
     {
       title: "Delete entry",
       description:
         "Delete an entry. With `expected_version`, it only deletes if nobody changed the entry since you read it (else CONFLICT). Without it, it deletes unconditionally.",
-      inputSchema: z.object({
+      input: z.object({
         blob,
         path,
         expected_version: expectedVersion
           .optional()
           .describe("The version you read"),
       }),
-      annotations: { ...WRITE, destructiveHint: true },
+      annotations: REPLACE,
     },
     ({ blob, path, expected_version }) =>
-      run(() => session.remove(blob, path, expected_version ?? null)),
+      session.remove(blob, path, expected_version ?? null),
   );
 
-  server.registerTool(
+  tool(
     "search",
     {
       title: "Search",
       description:
         "Full-text search over entry paths and content, best matches first. Searches every blob unless `blob` is given. Returns paths with snippets; use read_entry for the full content.",
-      inputSchema: z.object({
+      input: z.object({
         query: z.string().describe("Words to search for"),
         blob: blob.optional().describe("Search only this blob"),
         limit: z.number().int().min(1).max(LIMITS.searchMax).optional(),
       }),
       annotations: READ,
     },
-    ({ query, ...options }) =>
-      run(async () => ({
-        hits: await session.search(query, defined(options)),
-      })),
+    async ({ query, ...options }) => ({
+      hits: await session.search(query, defined(options)),
+    }),
   );
 
   return server;
@@ -203,8 +263,14 @@ const maxRequestBodySize = 8 * LIMITS.entryBytes;
 
 export const mcpRoutes = new Hono<{ Bindings: Env }>();
 
-mcpRoutes.post("/", async (c) => {
+// Origin comes first, before method dispatch and auth, so a cross-site request
+// learns nothing about the endpoint.
+mcpRoutes.use("*", async (c, next) => {
   if (foreignOrigin(c.req.raw)) return rejection(403, "Origin not allowed");
+  await next();
+});
+
+mcpRoutes.post("/", async (c) => {
   // Failing here, before the MCP handler, turns a bad token into an HTTP 401.
   const session = machineSession(c.req.raw, c.env);
   await session.whoami();

@@ -17,7 +17,7 @@ const TOOLS = {
   list_entries: { readOnlyHint: true },
   read_entry: { readOnlyHint: true },
   search: { readOnlyHint: true },
-  write_entry: { readOnlyHint: false, destructiveHint: false },
+  write_entry: { readOnlyHint: false, destructiveHint: true },
   append_entry: { readOnlyHint: false, destructiveHint: false },
   delete_entry: { readOnlyHint: false, destructiveHint: true },
 };
@@ -131,6 +131,11 @@ export const checks = [
         "expected_version",
         "path",
       ]);
+      // Validation runs in the tool, but the advertised schema keeps every constraint.
+      const version = write.inputSchema.properties.expected_version;
+      assert.equal(version.type, "integer");
+      assert.equal(version.minimum, 0);
+      assert.ok(version.description);
       assert.match(client.getInstructions() ?? "", /expected_version/);
       await client.close();
     },
@@ -337,6 +342,48 @@ export const checks = [
     },
   },
 
+  ...perEra(
+    "mcp: schema violations are INVALID tool errors, unknown tools are protocol errors",
+    async (ctx, era) => {
+      const blob = await ctx.createBlob("mcp");
+      const client = await connect(ctx, era);
+      const write = { blob, path: "a.md", content: "x" };
+      for (const [name, args, field] of [
+        ["write_entry", { ...write, expected_version: -1 }, "expected_version"],
+        [
+          "write_entry",
+          { ...write, expected_version: 1.5 },
+          "expected_version",
+        ],
+        [
+          "write_entry",
+          { ...write, expected_version: "0" },
+          "expected_version",
+        ],
+        ["write_entry", { blob, path: "a.md", expected_version: 0 }, "content"],
+        [
+          "delete_entry",
+          { blob, path: "a.md", expected_version: -1 },
+          "expected_version",
+        ],
+        ["read_entry", { blob }, "path"],
+        ["list_entries", { blob, limit: 0 }, "limit"],
+        ["search", { query: "x", limit: 51 }, "limit"],
+      ]) {
+        const error = await callError(client, name, args, "INVALID");
+        assert.match(error.message, new RegExp(field), JSON.stringify(error));
+      }
+      assert.deepEqual(
+        (await call(client, "list_entries", { blob })).entries,
+        [],
+      );
+      await assert.rejects(
+        client.callTool({ name: "no_such_tool", arguments: {} }),
+      );
+      await client.close();
+    },
+  ),
+
   {
     name: "mcp: missing, malformed, unknown, revoked and admin tokens get HTTP 401",
     async run(ctx) {
@@ -380,14 +427,27 @@ export const checks = [
       );
       const own = await rawPost(ctx, { token, origin: ctx.url });
       assert.equal(own.status, 200, await own.text());
+      // Origin is checked before method dispatch, so other methods get 403 too.
+      for (const method of ["GET", "DELETE", "OPTIONS"]) {
+        const response = await ctx.request("/mcp", {
+          method,
+          token,
+          headers: { Origin: "https://evil.example" },
+        });
+        assert.equal(
+          response.status,
+          403,
+          `${method}: ${await response.text()}`,
+        );
+      }
     },
   },
 
   {
-    name: "mcp: GET and DELETE get 405",
+    name: "mcp: GET, DELETE and OPTIONS get 405",
     async run(ctx) {
       const { token } = await ctx.addMachine();
-      for (const method of ["GET", "DELETE"]) {
+      for (const method of ["GET", "DELETE", "OPTIONS"]) {
         const response = await ctx.request("/mcp", { method, token });
         assert.equal(
           response.status,
