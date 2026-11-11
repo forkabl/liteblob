@@ -5,195 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assert, unique } from "../lib.mjs";
 
-export const checks = [
-  {
-    name: "admin: require admin credentials and reject machine tokens",
-    async run(ctx) {
-      for (const path of ["/v1/admin/blobs", "/v1/admin/machines"]) {
-        await ctx.expectProblem(await ctx.request(path), 401, "UNAUTHORIZED");
-        await ctx.expectProblem(
-          await ctx.request(path, { token: "wrong" }),
-          401,
-          "UNAUTHORIZED",
-        );
-      }
-      const { token } = await ctx.addMachine();
-      await ctx.expectProblem(
-        await ctx.request("/v1/admin/blobs", { token }),
-        401,
-        "UNAUTHORIZED",
-      );
-      await ctx.expectProblem(
-        await ctx.request("/v1/blobs", { token: ctx.adminSecret }),
-        401,
-        "UNAUTHORIZED",
-      );
-    },
-  },
-  {
-    name: "admin: create, list, reject duplicates and delete blobs",
-    async run(ctx) {
-      const name = await ctx.createBlob("admin");
-      await ctx.expectProblem(
-        await ctx.admin("/v1/admin/blobs", { method: "POST", json: { name } }),
-        409,
-        "ALREADY_EXISTS",
-      );
-      for (const name of ["", "Invalid", "../bad", "a".repeat(64)]) {
-        await ctx.expectProblem(
-          await ctx.admin("/v1/admin/blobs", {
-            method: "POST",
-            json: { name },
-          }),
-          400,
-          "INVALID",
-        );
-      }
-      await ctx.expectProblem(
-        await ctx.admin(`/v1/admin/blobs/${unique("missing")}`, {
-          method: "DELETE",
-        }),
-        404,
-        "NOT_FOUND",
-      );
-
-      const response = await ctx.admin("/v1/admin/blobs");
-      assert.equal(response.status, 200);
-      const { blobs } = await response.json();
-      const blob = blobs.find((blob) => blob.name === name);
-      assert.deepEqual(Object.keys(blob).sort(), [
-        "bytes",
-        "created_at",
-        "entries",
-        "name",
-      ]);
-      assert.equal(blob.entries, 0);
-      assert.equal(blob.bytes, 0);
-      assert.ok(Number.isFinite(Date.parse(blob.created_at)));
-      assert.equal(
-        (await ctx.admin(`/v1/admin/blobs/${name}`, { method: "DELETE" }))
-          .status,
-        204,
-      );
-      const after = await (await ctx.admin("/v1/admin/blobs")).json();
-      assert.ok(!after.blobs.some((blob) => blob.name === name));
-    },
-  },
-  {
-    name: "admin: validate JSON bodies and labels",
-    async run(ctx) {
-      for (const path of ["/v1/admin/blobs", "/v1/admin/machines"]) {
-        for (const body of ["{", "null", "[]", "{}", '{"name":1,"label":1}']) {
-          await ctx.expectProblem(
-            await ctx.admin(path, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body,
-            }),
-            400,
-            "INVALID",
-          );
-        }
-      }
-      for (const label of ["", "  ", "x".repeat(65)]) {
-        await ctx.expectProblem(
-          await ctx.admin("/v1/admin/machines", {
-            method: "POST",
-            json: { label },
-          }),
-          400,
-          "INVALID",
-        );
-      }
-    },
-  },
-  {
-    name: "admin: add, list and revoke machines without leaking tokens",
-    async run(ctx) {
-      const label = unique("admin-machine");
-      const { id, token, install_command } = await ctx.addMachine(label);
-      assert.match(id, /^[0-9a-f]{16}$/);
-      assert.match(token, new RegExp(`^lb_${id}_[A-Za-z0-9_-]{43}$`));
-      assert.equal(
-        install_command,
-        `curl -fsSL ${ctx.url}/install.sh | sh -s -- ${token}`,
-      );
-      const response = await ctx.admin("/v1/admin/machines");
-      const text = await response.text();
-      assert.ok(!text.includes(token));
-      assert.ok(!text.includes("token_hash"));
-      const machine = JSON.parse(text).machines.find(
-        (machine) => machine.id === id,
-      );
-      assert.equal(machine.label, label);
-      assert.equal(machine.last_used_at, null);
-
-      assert.equal((await ctx.request("/v1/blobs", { token })).status, 200);
-      const used = (
-        await (await ctx.admin("/v1/admin/machines")).json()
-      ).machines.find((machine) => machine.id === id);
-      assert.ok(Number.isFinite(Date.parse(used.last_used_at)));
-      assert.equal((await ctx.request("/v1/blobs", { token })).status, 200);
-      const again = (
-        await (await ctx.admin("/v1/admin/machines")).json()
-      ).machines.find((machine) => machine.id === id);
-      assert.equal(again.last_used_at, used.last_used_at);
-      assert.equal(
-        (await ctx.admin(`/v1/admin/machines/${id}`, { method: "DELETE" }))
-          .status,
-        204,
-      );
-      await ctx.expectProblem(
-        await ctx.admin(`/v1/admin/machines/${id}`, { method: "DELETE" }),
-        404,
-        "NOT_FOUND",
-      );
-      assert.ok(
-        !(await (await ctx.admin("/v1/admin/machines")).json()).machines.some(
-          (machine) => machine.id === id,
-        ),
-      );
-      await ctx.expectProblem(
-        await ctx.request("/v1/blobs", { token }),
-        401,
-        "UNAUTHORIZED",
-      );
-    },
-  },
-  {
-    name: "admin: malformed, unknown and incorrect machine tokens are unauthorized",
-    async run(ctx) {
-      const { token } = await ctx.addMachine();
-      const wrongSecret = `${token.slice(0, -1)}${token.endsWith("A") ? "B" : "A"}`;
-      for (const candidate of [
-        undefined,
-        "bad",
-        "lb_123_secret",
-        `lb_${"0".repeat(16)}_${"A".repeat(43)}`,
-        wrongSecret,
-      ]) {
-        await ctx.expectProblem(
-          await ctx.request("/v1/blobs", { token: candidate }),
-          401,
-          "UNAUTHORIZED",
-        );
-        await ctx.expectProblem(
-          await ctx.request(`/v1/blobs/${unique("missing")}/entries`, {
-            token: candidate,
-          }),
-          401,
-          "UNAUTHORIZED",
-        );
-      }
-      await ctx.expectProblem(
-        await ctx.request(`/v1/blobs/${unique("missing")}/entries`, { token }),
-        404,
-        "NOT_FOUND",
-      );
-    },
-  },
-];
-
 const basicAuth = (ctx) =>
   `Basic ${Buffer.from(`owner:${ctx.adminSecret}`).toString("base64")}`;
 async function consoleRequest(
@@ -212,8 +23,341 @@ async function consoleRequest(
     ...(form ? { body: new URLSearchParams(form) } : {}),
   });
 }
+async function expectConsoleError(response, status, message) {
+  assert.equal(response.status, status);
+  assert.match(response.headers.get("content-type") ?? "", /text\/html/);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+  assert.match(
+    response.headers.get("content-security-policy") ?? "",
+    /frame-ancestors 'none'/,
+  );
+  const html = await response.text();
+  assert.ok(html.startsWith("<!doctype html>"));
+  assert.ok(message.test(html), "HTML error explains the failure");
+  assert.ok(html.includes('href="/admin">Back to admin</a>'));
+}
+const connections = async (ctx) =>
+  (await (await ctx.admin("/v1/admin/connections")).json()).connections;
+const blobs = async (ctx) =>
+  (await (await ctx.admin("/v1/admin/blobs")).json()).blobs;
 
-checks.push(
+export const checks = [
+  {
+    name: "admin: require admin credentials and reject connection tokens",
+    async run(ctx) {
+      for (const path of ["/v1/admin/blobs", "/v1/admin/connections"]) {
+        await ctx.expectProblem(await ctx.request(path), 401, "UNAUTHORIZED");
+        await ctx.expectProblem(
+          await ctx.request(path, { token: "wrong" }),
+          401,
+          "UNAUTHORIZED",
+        );
+        await ctx.expectProblem(
+          await ctx.request(path, {
+            headers: { Authorization: basicAuth(ctx) },
+          }),
+          401,
+          "UNAUTHORIZED",
+        );
+      }
+      const blob = await ctx.createBlob("admin-auth");
+      const { token } = await ctx.connect(blob);
+      await ctx.expectProblem(
+        await ctx.request("/v1/admin/blobs", { token }),
+        401,
+        "UNAUTHORIZED",
+      );
+      await ctx.expectProblem(
+        await ctx.request("/v1/blobs", { token: ctx.adminSecret }),
+        401,
+        "UNAUTHORIZED",
+      );
+    },
+  },
+  {
+    name: "admin: create, list and delete blobs with connection counts",
+    async run(ctx) {
+      const name = await ctx.createBlob("admin");
+      await ctx.expectProblem(
+        await ctx.admin("/v1/admin/blobs", { method: "POST", json: { name } }),
+        409,
+        "ALREADY_EXISTS",
+      );
+      for (const name of ["", "Invalid", "../bad", "a".repeat(64)]) {
+        await ctx.expectProblem(
+          await ctx.admin("/v1/admin/blobs", {
+            method: "POST",
+            json: { name },
+          }),
+          400,
+          "INVALID",
+        );
+      }
+      const blob = (await blobs(ctx)).find((blob) => blob.name === name);
+      assert.deepEqual(Object.keys(blob).sort(), [
+        "bytes",
+        "connections",
+        "created_at",
+        "entries",
+        "name",
+      ]);
+      assert.equal(blob.entries, 0);
+      assert.equal(blob.bytes, 0);
+      assert.equal(blob.connections, 0);
+      assert.ok(Number.isFinite(Date.parse(blob.created_at)));
+      assert.equal(
+        (await ctx.admin(`/v1/admin/blobs/${name}`, { method: "DELETE" }))
+          .status,
+        204,
+      );
+      assert.ok(!(await blobs(ctx)).some((blob) => blob.name === name));
+      await ctx.expectProblem(
+        await ctx.admin(`/v1/admin/blobs/${unique("missing")}`, {
+          method: "DELETE",
+        }),
+        404,
+        "NOT_FOUND",
+      );
+    },
+  },
+  {
+    name: "admin: connect per blob, list, record use and revoke without leaking tokens",
+    async run(ctx) {
+      const blob = await ctx.createBlob("connections");
+      const label = unique("connection");
+      const { id, token, install_command } = await ctx.connect(blob, label);
+      const other = await ctx.connect(blob);
+      assert.match(id, /^[0-9a-f]{16}$/);
+      assert.ok(new RegExp(`^lb_${id}_[A-Za-z0-9_-]{43}$`).test(token));
+      assert.ok(
+        install_command ===
+          `curl -fsSL ${ctx.url}/install.sh | sh -s -- ${token}`,
+      );
+      const listed = await ctx.admin("/v1/admin/connections");
+      const text = await listed.text();
+      assert.ok(!text.includes(token));
+      assert.ok(!text.includes("token_hash"));
+      const connection = JSON.parse(text).connections.find(
+        (connection) => connection.id === id,
+      );
+      assert.deepEqual(Object.keys(connection).sort(), [
+        "blob",
+        "created_at",
+        "id",
+        "label",
+        "last_used_at",
+      ]);
+      assert.equal(connection.blob, blob);
+      assert.equal(connection.label, label);
+      assert.equal(connection.last_used_at, null);
+      assert.equal(
+        (await blobs(ctx)).find((record) => record.name === blob).connections,
+        2,
+      );
+      const visible = await (await ctx.request("/v1/blobs", { token })).json();
+      assert.deepEqual(
+        visible.blobs.map((record) => record.name),
+        [blob],
+      );
+      const used = (await connections(ctx)).find((record) => record.id === id);
+      assert.ok(Number.isFinite(Date.parse(used.last_used_at)));
+      assert.equal((await ctx.request("/v1/blobs", { token })).status, 200);
+      assert.equal(
+        (await connections(ctx)).find((record) => record.id === id)
+          .last_used_at,
+        used.last_used_at,
+      );
+      assert.equal(
+        (await ctx.admin(`/v1/admin/connections/${id}`, { method: "DELETE" }))
+          .status,
+        204,
+      );
+      await ctx.expectProblem(
+        await ctx.request("/v1/blobs", { token }),
+        401,
+        "UNAUTHORIZED",
+      );
+      await ctx.expectProblem(
+        await ctx.admin(`/v1/admin/connections/${id}`, { method: "DELETE" }),
+        404,
+        "NOT_FOUND",
+      );
+      assert.ok(!(await connections(ctx)).some((record) => record.id === id));
+      assert.equal(
+        (await blobs(ctx)).find((record) => record.name === blob).connections,
+        1,
+      );
+      assert.equal(
+        (await ctx.request("/v1/blobs", { token: other.token })).status,
+        200,
+      );
+    },
+  },
+  {
+    name: "admin: validate JSON and labels and reject connections to unknown blobs",
+    async run(ctx) {
+      const blob = await ctx.createBlob("validation");
+      for (const path of [
+        "/v1/admin/blobs",
+        `/v1/admin/blobs/${blob}/connections`,
+      ]) {
+        for (const body of ["{", "null", "[]", "{}", '{"name":1,"label":1}']) {
+          await ctx.expectProblem(
+            await ctx.admin(path, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body,
+            }),
+            400,
+            "INVALID",
+          );
+        }
+      }
+      for (const label of ["", "  ", "x".repeat(65)]) {
+        await ctx.expectProblem(
+          await ctx.admin(`/v1/admin/blobs/${blob}/connections`, {
+            method: "POST",
+            json: { label },
+          }),
+          400,
+          "INVALID",
+        );
+      }
+      await ctx.expectProblem(
+        await ctx.admin(`/v1/admin/blobs/${unique("missing")}/connections`, {
+          method: "POST",
+          json: { label: "test" },
+        }),
+        404,
+        "NOT_FOUND",
+      );
+    },
+  },
+  {
+    name: "admin: deleting a blob revokes its connections and preserves other blobs",
+    async run(ctx) {
+      const blob = await ctx.createBlob("cascade");
+      const otherBlob = await ctx.createBlob("preserved");
+      const first = await ctx.connect(blob);
+      const second = await ctx.connect(blob);
+      const other = await ctx.connect(otherBlob);
+      await ctx.expectProblem(
+        await ctx.request(`/v1/blobs/${otherBlob}/entries`, {
+          token: first.token,
+        }),
+        404,
+        "NOT_FOUND",
+      );
+      assert.equal(
+        (await ctx.admin(`/v1/admin/blobs/${blob}`, { method: "DELETE" }))
+          .status,
+        204,
+      );
+      const listed = await connections(ctx);
+      assert.ok(!listed.some((connection) => connection.blob === blob));
+      assert.ok(listed.some((connection) => connection.id === other.id));
+      for (const { token } of [first, second])
+        await ctx.expectProblem(
+          await ctx.request("/v1/blobs", { token }),
+          401,
+          "UNAUTHORIZED",
+        );
+      assert.equal(
+        (await ctx.request("/v1/blobs", { token: other.token })).status,
+        200,
+      );
+      assert.equal(
+        (
+          await ctx.admin("/v1/admin/blobs", {
+            method: "POST",
+            json: { name: blob },
+          })
+        ).status,
+        201,
+      );
+      assert.equal(
+        (await blobs(ctx)).find((record) => record.name === blob).connections,
+        0,
+      );
+      await ctx.expectProblem(
+        await ctx.request("/v1/blobs", { token: first.token }),
+        401,
+        "UNAUTHORIZED",
+      );
+    },
+  },
+  {
+    name: "admin: malformed, unknown and incorrect connection tokens are unauthorized",
+    async run(ctx) {
+      const blob = await ctx.createBlob("token-check");
+      const { token } = await ctx.connect(blob);
+      const wrongSecret = `${token.slice(0, -1)}${token.endsWith("A") ? "B" : "A"}`;
+      for (const candidate of [
+        undefined,
+        "bad",
+        "lb_123_secret",
+        `lb_${"0".repeat(16)}_${"A".repeat(43)}`,
+        wrongSecret,
+      ]) {
+        await ctx.expectProblem(
+          await ctx.request("/v1/blobs", { token: candidate }),
+          401,
+          "UNAUTHORIZED",
+        );
+        await ctx.expectProblem(
+          await ctx.request(`/v1/blobs/${blob}/entries`, { token: candidate }),
+          401,
+          "UNAUTHORIZED",
+        );
+      }
+    },
+  },
+  {
+    name: "admin: require Bearer auth and application/json on writes",
+    async run(ctx) {
+      const blob = await ctx.createBlob("media");
+      for (const path of [
+        "/v1/admin/blobs",
+        `/v1/admin/blobs/${blob}/connections`,
+      ]) {
+        const body = JSON.stringify({
+          name: unique("media"),
+          label: unique("media"),
+        });
+        await ctx.expectProblem(
+          await ctx.request(path, {
+            method: "POST",
+            headers: {
+              Authorization: basicAuth(ctx),
+              "Content-Type": "text/plain",
+              Origin: "https://evil.invalid",
+            },
+            body,
+          }),
+          401,
+          "UNAUTHORIZED",
+        );
+        for (const headers of [{}, { "Content-Type": "text/plain" }]) {
+          await ctx.expectProblem(
+            await ctx.admin(path, { method: "POST", headers, body }),
+            415,
+            "UNSUPPORTED_MEDIA_TYPE",
+          );
+        }
+      }
+      assert.equal(
+        (
+          await ctx.admin(`/v1/admin/blobs/${blob}/connections`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json; charset=utf-8" },
+            body: JSON.stringify({ label: unique("charset") }),
+          })
+        ).status,
+        201,
+      );
+    },
+  },
   {
     name: "console: require Basic auth and set security headers",
     async run(ctx) {
@@ -236,250 +380,235 @@ checks.push(
         );
       }
       const response = await consoleRequest(ctx);
-
       assert.equal(response.status, 200);
       const html = await response.text();
-      assert.match(html, /<ul>/);
-      assert.match(html, /name="name"/);
-      assert.match(html, /name="label"/);
+      assert.ok(html.includes('aria-labelledby="blobs"'));
+      assert.ok(html.includes('aria-labelledby="connections"'));
       assert.ok(!html.includes("<script"));
     },
   },
   {
-    name: "console: reject cross-origin writes and accept same-origin fetch metadata",
+    name: "console: reject cross-origin connection forms and accept same-origin fetch metadata",
     async run(ctx) {
+      const blob = await ctx.createBlob("origin");
       for (const origin of [
         null,
         "null",
         "https://example.invalid",
         `${ctx.url}.invalid`,
       ]) {
-        const response = await consoleRequest(ctx, "/admin/machines", {
-          method: "POST",
-          origin,
-          form: { label: "blocked" },
-        });
-        assert.equal(response.status, 403);
+        assert.equal(
+          (
+            await consoleRequest(ctx, `/admin/blobs/${blob}/connections`, {
+              method: "POST",
+              origin,
+              form: { label: "blocked" },
+            })
+          ).status,
+          403,
+        );
       }
-      const response = await consoleRequest(ctx, "/admin/machines", {
-        method: "POST",
-        origin: null,
-        headers: { "Sec-Fetch-Site": "same-origin" },
-        form: { label: unique("metadata") },
-      });
+      const response = await consoleRequest(
+        ctx,
+        `/admin/blobs/${blob}/connections`,
+        {
+          method: "POST",
+          origin: null,
+          headers: { "Sec-Fetch-Site": "same-origin" },
+          form: { label: unique("metadata") },
+        },
+      );
       assert.equal(response.status, 200);
       assert.ok(
-        (await response.text()).includes(
-          "Copy it now, it will not be shown again",
-        ),
-        "show the one-time token warning",
+        /copy it now, it will not be shown again/i.test(await response.text()),
+      );
+      assert.equal(
+        (await blobs(ctx)).find((record) => record.name === blob).connections,
+        1,
       );
     },
   },
   {
-    name: "console: create and confirm deletion through forms",
+    name: "console: Connect page and command identify one blob, escape labels and show tokens once",
     async run(ctx) {
-      const name = unique("console");
-      const created = await consoleRequest(ctx, "/admin/blobs", {
-        method: "POST",
-        form: { name },
-      });
-      assert.equal(created.status, 303);
-      assert.equal(created.headers.get("location"), "/admin");
-      const refused = await consoleRequest(ctx, `/admin/blobs/${name}/delete`, {
-        method: "POST",
-        form: { confirmation: "wrong" },
-      });
-      assert.equal(refused.headers.get("cache-control"), "no-store");
-      assert.equal(refused.headers.get("referrer-policy"), "no-referrer");
-      await expectConsoleError(refused, 400, /Deletion was not confirmed/);
-
-      const html = await (await consoleRequest(ctx)).text();
-      assert.ok(html.includes(name));
-      assert.ok(html.includes(`href="/admin/blobs/${name}/delete"`));
-      const confirm = await consoleRequest(ctx, `/admin/blobs/${name}/delete`);
-      assert.equal(confirm.status, 200);
-      const confirmHtml = await confirm.text();
-      assert.match(confirmHtml, /cannot be undone/);
-      assert.ok(confirmHtml.includes(`name="confirmation" value="${name}"`));
-      const deleted = await consoleRequest(ctx, `/admin/blobs/${name}/delete`, {
-        method: "POST",
-        form: { confirmation: name },
-      });
-      assert.equal(deleted.status, 303);
-      assert.equal(deleted.headers.get("location"), "/admin");
-      assert.ok(!(await (await consoleRequest(ctx)).text()).includes(name));
-    },
-  },
-  {
-    name: "console: show a machine token once, escape labels and revoke access",
-    async run(ctx) {
+      const blob = await ctx.createBlob("console-connect");
+      const main = await (await consoleRequest(ctx)).text();
+      assert.ok(main.includes(`href="/admin/blobs/${blob}/connect"`));
+      const connect = await consoleRequest(ctx, `/admin/blobs/${blob}/connect`);
+      assert.equal(connect.status, 200);
+      const connectHtml = await connect.text();
+      assert.ok(
+        connectHtml.includes(`action="/admin/blobs/${blob}/connections"`),
+      );
+      assert.ok(connectHtml.includes('name="label"'));
       const label = `<img src=x onerror='x'>${unique("m")}`;
-      const response = await consoleRequest(ctx, "/admin/machines", {
-        method: "POST",
-        form: { label },
-      });
+      const response = await consoleRequest(
+        ctx,
+        `/admin/blobs/${blob}/connections`,
+        { method: "POST", form: { label } },
+      );
       assert.equal(response.status, 200);
-      const result = await response.text();
-      assert.ok(
-        result.includes("Copy it now, it will not be shown again"),
-        "show the one-time token warning",
-      );
-      assert.ok(
-        result.includes("Run this on <strong>"),
-        "show the destination machine instruction",
-      );
-      assert.ok(!result.includes(label));
-      assert.ok(result.includes("&lt;img src=x onerror=&#39;x&#39;&gt;"));
-      assert.ok(
-        result.includes("It contains a secret"),
-        "warn about keeping the token out of shell history",
-      );
-      assert.ok(result.includes("HISTCONTROL=ignorespace"));
-      const token = result.match(/lb_[0-9a-f]{16}_[A-Za-z0-9_-]{43}/)?.[0];
-      assert.ok(token, "result includes the one-time machine token");
-      const id = token.split("_")[1];
-
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      const html = await response.text();
+      assert.ok(!html.includes(label));
+      assert.ok(html.includes("&lt;img src=x onerror=&#39;x&#39;&gt;"));
+      assert.ok(html.includes(`liteblob-${blob}`));
+      assert.ok(/copy it now, it will not be shown again/i.test(html));
+      assert.ok(html.includes("HISTCONTROL=ignorespace"));
+      const token = html.match(/lb_[0-9a-f]{16}_[A-Za-z0-9_-]{43}/)?.[0];
+      assert.ok(token, "command includes the one-time connection token");
       const listing = await (await consoleRequest(ctx)).text();
       assert.ok(!listing.includes(token));
       assert.ok(!listing.includes(label));
       assert.ok(listing.includes("&lt;img src=x onerror=&#39;x&#39;&gt;"));
-      const confirm = await consoleRequest(ctx, `/admin/machines/${id}/revoke`);
-      assert.equal(confirm.status, 200);
-      const confirmHtml = await confirm.text();
-      assert.ok(!confirmHtml.includes(label));
-      assert.match(confirmHtml, /lose access immediately/);
+      const id = token.split("_")[1];
+      const confirmation = await consoleRequest(
+        ctx,
+        `/admin/connections/${id}/revoke`,
+      );
+      assert.equal(confirmation.status, 200);
+      const revokeHtml = await confirmation.text();
+      assert.ok(
+        revokeHtml.includes(`action="/admin/connections/${id}/revoke"`),
+      );
+      assert.ok(!revokeHtml.includes(label));
+      assert.ok(revokeHtml.includes("&lt;img src=x onerror=&#39;x&#39;&gt;"));
+      assert.equal((await ctx.request("/v1/blobs", { token })).status, 200);
+      assert.equal(
+        (
+          await consoleRequest(ctx, `/admin/connections/${id}/revoke`, {
+            method: "POST",
+            origin: "https://evil.invalid",
+            form: {},
+          })
+        ).status,
+        403,
+      );
       assert.equal((await ctx.request("/v1/blobs", { token })).status, 200);
       const revoked = await consoleRequest(
         ctx,
-        `/admin/machines/${id}/revoke`,
+        `/admin/connections/${id}/revoke`,
         { method: "POST", form: {} },
       );
       assert.equal(revoked.status, 303);
       assert.equal(revoked.headers.get("location"), "/admin");
-      const machines = (await (await ctx.admin("/v1/admin/machines")).json())
-        .machines;
-      assert.ok(!machines.some((machine) => machine.id === id));
       await ctx.expectProblem(
         await ctx.request("/v1/blobs", { token }),
         401,
         "UNAUTHORIZED",
       );
+      assert.ok(
+        !(await connections(ctx)).some((connection) => connection.id === id),
+      );
     },
   },
-);
-
-async function expectConsoleError(response, status, message) {
-  assert.equal(response.status, status);
-  assert.match(response.headers.get("content-type") ?? "", /text\/html/);
-  assert.equal(response.headers.get("cache-control"), "no-store");
-  assert.equal(response.headers.get("referrer-policy"), "no-referrer");
-  assert.match(
-    response.headers.get("content-security-policy") ?? "",
-    /frame-ancestors 'none'/,
-  );
-  const html = await response.text();
-  assert.match(html, /<!doctype html>/);
-  assert.match(html, message);
-  assert.match(html, /href="\/admin">Back to admin<\/a>/);
-  return html;
-}
-
-checks.push({
-  name: "console: render duplicate, invalid and missing-resource errors as HTML",
-  async run(ctx) {
-    const name = await ctx.createBlob("console-errors");
-    await expectConsoleError(
-      await consoleRequest(ctx, "/admin/blobs", {
+  {
+    name: "console: delete confirmation describes revoked connections and deletion revokes them",
+    async run(ctx) {
+      const blob = unique("console-delete");
+      assert.equal(
+        (
+          await consoleRequest(ctx, "/admin/blobs", {
+            method: "POST",
+            form: { name: blob },
+          })
+        ).status,
+        303,
+      );
+      const first = await ctx.connect(blob);
+      const second = await ctx.connect(blob);
+      const confirmation = await consoleRequest(
+        ctx,
+        `/admin/blobs/${blob}/delete`,
+      );
+      assert.equal(confirmation.status, 200);
+      const html = await confirmation.text();
+      assert.ok(html.includes("revokes 2 connections"));
+      assert.ok(html.includes(`name="confirmation" value="${blob}"`));
+      assert.ok((await blobs(ctx)).some((record) => record.name === blob));
+      await expectConsoleError(
+        await consoleRequest(ctx, `/admin/blobs/${blob}/delete`, {
+          method: "POST",
+          form: { confirmation: "wrong" },
+        }),
+        400,
+        /Deletion was not confirmed/,
+      );
+      assert.equal(
+        (
+          await consoleRequest(ctx, `/admin/blobs/${blob}/delete`, {
+            method: "POST",
+            origin: null,
+            form: { confirmation: blob },
+          })
+        ).status,
+        403,
+      );
+      assert.ok((await blobs(ctx)).some((record) => record.name === blob));
+      const deleted = await consoleRequest(ctx, `/admin/blobs/${blob}/delete`, {
         method: "POST",
-        form: { name },
-      }),
-      409,
-      /already exists/,
-    );
-    await expectConsoleError(
-      await consoleRequest(ctx, "/admin/machines", {
-        method: "POST",
-        form: { label: "  " },
-      }),
-      400,
-      /Labels are 1-64 characters/,
-    );
-    const missing = unique("console-missing");
-    await expectConsoleError(
-      await consoleRequest(ctx, `/admin/blobs/${missing}/delete`, {
-        method: "POST",
-        form: { confirmation: missing },
-      }),
-      404,
-      /not found/,
-    );
-    const api = await ctx.admin("/v1/admin/blobs", {
-      method: "POST",
-      json: { name },
-    });
-    await ctx.expectProblem(api, 409, "ALREADY_EXISTS");
-  },
-});
-
-checks.push({
-  name: "admin: require Bearer auth and application/json on writes",
-  async run(ctx) {
-    for (const path of ["/v1/admin/blobs", "/v1/admin/machines"]) {
-      const payload = JSON.stringify({
-        name: unique("media-type"),
-        label: unique("media-machine"),
+        form: { confirmation: blob },
       });
-      await ctx.expectProblem(
-        await ctx.request(path, { headers: { Authorization: basicAuth(ctx) } }),
-        401,
-        "UNAUTHORIZED",
-      );
-      await ctx.expectProblem(
-        await ctx.request(path, {
+      assert.equal(deleted.status, 303);
+      assert.equal(deleted.headers.get("location"), "/admin");
+      assert.ok(!(await blobs(ctx)).some((record) => record.name === blob));
+      for (const { token } of [first, second])
+        await ctx.expectProblem(
+          await ctx.request("/v1/blobs", { token }),
+          401,
+          "UNAUTHORIZED",
+        );
+    },
+  },
+  {
+    name: "console: render duplicate, invalid and missing-resource errors as HTML",
+    async run(ctx) {
+      const blob = await ctx.createBlob("console-errors");
+      await expectConsoleError(
+        await consoleRequest(ctx, "/admin/blobs", {
           method: "POST",
-          headers: {
-            Authorization: basicAuth(ctx),
-            "Content-Type": "text/plain",
-            Origin: "https://evil.invalid",
-          },
-          body: payload,
+          form: { name: blob },
         }),
-        401,
-        "UNAUTHORIZED",
+        409,
+        /already exists/,
+      );
+      await expectConsoleError(
+        await consoleRequest(ctx, `/admin/blobs/${blob}/connections`, {
+          method: "POST",
+          form: { label: " " },
+        }),
+        400,
+        /Labels are 1-64 characters/,
+      );
+      for (const action of ["connect", "delete"]) {
+        await expectConsoleError(
+          await consoleRequest(
+            ctx,
+            `/admin/blobs/${unique("missing")}/${action}`,
+          ),
+          404,
+          /not found/,
+        );
+      }
+      await expectConsoleError(
+        await consoleRequest(
+          ctx,
+          `/admin/connections/${unique("missing")}/revoke`,
+        ),
+        404,
+        /not found/,
       );
       await ctx.expectProblem(
-        await ctx.admin(path, {
-          method: "POST",
-          headers: { "Content-Type": "text/plain" },
-          body: payload,
-        }),
-        415,
-        "UNSUPPORTED_MEDIA_TYPE",
-      );
-      await ctx.expectProblem(
-        await ctx.admin(path, {
-          method: "POST",
-          body: payload,
-        }),
-        415,
-        "UNSUPPORTED_MEDIA_TYPE",
-      );
-    }
-    const name = unique("charset");
-    assert.equal(
-      (
         await ctx.admin("/v1/admin/blobs", {
           method: "POST",
-          headers: { "Content-Type": "application/json; charset=utf-8" },
-          body: JSON.stringify({ name }),
-        })
-      ).status,
-      201,
-    );
+          json: { name: blob },
+        }),
+        409,
+        "ALREADY_EXISTS",
+      );
+    },
   },
-});
-
+];
 checks.push({
   name: "console: accept a UTF-8 admin password on a fresh Worker",
   async run() {
