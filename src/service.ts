@@ -41,7 +41,10 @@ function checkVersion(version: number): number {
   return version;
 }
 
-/** Operations available to a machine token. Every call re-verifies the token. */
+/**
+ * Operations available to a machine token. Every call verifies the token
+ * before validating anything else, so an unknown token always gets 401.
+ */
 export class MachineSession {
   constructor(
     private readonly env: Env,
@@ -49,8 +52,11 @@ export class MachineSession {
   ) {}
 
   private async open(blob: string) {
-    unwrap(checkBlobName(blob));
-    const auth = unwrap(await account(this.env).authorize(this.token, blob));
+    const name = checkBlobName(blob);
+    const auth = unwrap(
+      await account(this.env).authorize(this.token, name.ok ? blob : null),
+    );
+    unwrap(name);
     if (!auth.blob)
       throw new LiteblobError("NOT_FOUND", `Blob '${blob}' not found`);
     return { stub: store(this.env, auth.blob.uid), machineId: auth.machine.id };
@@ -82,8 +88,8 @@ export class MachineSession {
   }
 
   async read(blob: string, path: string): Promise<Entry> {
-    unwrap(checkPath(path));
     const { stub } = await this.open(blob);
+    unwrap(checkPath(path));
     return unwrap(await stub.read(path));
   }
 
@@ -93,10 +99,10 @@ export class MachineSession {
     content: string,
     expectedVersion: number,
   ): Promise<EntrySummary> {
+    const { stub, machineId } = await this.open(blob);
     unwrap(checkPath(path));
     unwrap(checkContent(content));
     checkVersion(expectedVersion);
-    const { stub, machineId } = await this.open(blob);
     return unwrap(await stub.write(path, content, expectedVersion, machineId));
   }
 
@@ -105,9 +111,9 @@ export class MachineSession {
     path: string,
     text: string,
   ): Promise<EntrySummary> {
+    const { stub, machineId } = await this.open(blob);
     unwrap(checkPath(path));
     unwrap(checkContent(text));
-    const { stub, machineId } = await this.open(blob);
     return unwrap(await stub.append(path, text, machineId));
   }
 
@@ -116,9 +122,9 @@ export class MachineSession {
     path: string,
     expectedVersion: number | null,
   ): Promise<{ path: string }> {
+    const { stub } = await this.open(blob);
     unwrap(checkPath(path));
     if (expectedVersion !== null) checkVersion(expectedVersion);
-    const { stub } = await this.open(blob);
     return unwrap(await stub.remove(path, expectedVersion));
   }
 
@@ -127,15 +133,19 @@ export class MachineSession {
     query: string,
     options: { blob?: string; limit?: number } = {},
   ): Promise<BlobSearchHit[]> {
-    if (query.trim() === "")
-      throw new LiteblobError("INVALID", "Search query is empty");
     const limit = clamp(options.limit, LIMITS.searchDefault, LIMITS.searchMax);
+    const checkQuery = () => {
+      if (query.trim() === "")
+        throw new LiteblobError("INVALID", "Search query is empty");
+    };
     if (options.blob !== undefined) {
       const { stub } = await this.open(options.blob);
+      checkQuery();
       const hits = unwrap(await stub.search(query, limit));
       return hits.map((hit) => ({ blob: options.blob as string, ...hit }));
     }
     await this.whoami();
+    checkQuery();
     const blobs = await account(this.env).listBlobs();
     const results = await Promise.all(
       blobs.map(async (record) => {
