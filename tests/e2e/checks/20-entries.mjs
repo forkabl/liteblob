@@ -1,3 +1,5 @@
+import http from "node:http";
+import https from "node:https";
 import {
   Client,
   StreamableHTTPClientTransport,
@@ -6,6 +8,50 @@ import { assert, unique } from "../lib.mjs";
 
 const MAX_BYTES = 1024 * 1024;
 const entryUrl = (blob, path) => `/v1/blobs/${blob}/entries/${path}`;
+
+function rawRequest(ctx, path, token, method = "PUT", body = "content") {
+  const target = new URL(ctx.url);
+  const transport = target.protocol === "https:" ? https : http;
+  return new Promise((resolve, reject) => {
+    const pending = transport.request(
+      target,
+      {
+        path,
+        method,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "If-None-Match": "*",
+          "Content-Length": Buffer.byteLength(body),
+        },
+      },
+      (response) => {
+        const chunks = [];
+        response.on("data", (chunk) => chunks.push(chunk));
+        response.on("error", reject);
+        response.on("end", () =>
+          resolve(
+            new Response(Buffer.concat(chunks), {
+              status: response.statusCode,
+              headers: Object.fromEntries(
+                Object.entries(response.headers)
+                  .filter(([, value]) => value !== undefined)
+                  .map(([name, value]) => [
+                    name,
+                    Array.isArray(value) ? value.join(", ") : value,
+                  ]),
+              ),
+            }),
+          ),
+        );
+      },
+    );
+    pending.on("error", reject);
+    pending.setTimeout(10000, () =>
+      pending.destroy(new Error("Raw request timed out")),
+    );
+    pending.end(body);
+  });
+}
 
 async function setup(ctx) {
   const blob = await ctx.createBlob("entries");
@@ -654,6 +700,39 @@ export const checks = [
         await request(entryUrl(blob, "utf8.txt")),
         404,
         "NOT_FOUND",
+      );
+    },
+  },
+  {
+    name: "entries: raw dot segments are rejected before URL normalization",
+    async run(ctx) {
+      const { blob, machine, request, write } = await setup(ctx);
+      for (const path of [
+        "a/../x.md",
+        "a/%2e%2e/x.md",
+        "a/./x.md",
+        "./x.md",
+        "a/%2E/x.md",
+        "a/.%2e/x.md",
+        "a/%2e./x.md",
+      ]) {
+        await ctx.expectProblem(
+          await rawRequest(ctx, entryUrl(blob, path), machine.token),
+          400,
+          "INVALID",
+        );
+      }
+      assert.deepEqual(
+        await expectJson(await request(`/v1/blobs/${blob}/entries`)),
+        { entries: [], cursor: null },
+      );
+      await expectJson(
+        await write(".hidden/foo..bar.md", "valid dotted path"),
+        201,
+      );
+      assert.equal(
+        await (await request(entryUrl(blob, ".hidden/foo..bar.md"))).text(),
+        "valid dotted path",
       );
     },
   },

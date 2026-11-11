@@ -7,7 +7,8 @@ const encoder = new TextEncoder();
 const etag = (version: number) => `"${version}"`;
 
 function entryPath(c: EntryContext): string {
-  const pathname = new URL(c.req.url).pathname;
+  // Workerd preserves dot segments in Request.url; URL would normalize them away.
+  const pathname = /^https?:\/\/[^/]+([^?#]*)/.exec(c.req.raw.url)?.[1] ?? "";
   const encoded = pathname.split("/").slice(5).join("/");
   try {
     return decodeURIComponent(encoded);
