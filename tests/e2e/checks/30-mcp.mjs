@@ -17,7 +17,7 @@ const TOOLS = {
   list_entries: { readOnlyHint: true },
   read_entry: { readOnlyHint: true },
   search: { readOnlyHint: true },
-  write_entry: { readOnlyHint: false, destructiveHint: true },
+  write_entry: { readOnlyHint: false, destructiveHint: false },
   append_entry: { readOnlyHint: false, destructiveHint: false },
   delete_entry: { readOnlyHint: false, destructiveHint: true },
 };

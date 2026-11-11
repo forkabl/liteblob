@@ -26,12 +26,14 @@ const path = z
 const expectedVersion = z.number().int().min(0);
 
 const READ: ToolAnnotations = { readOnlyHint: true, openWorldHint: false };
-const ADD: ToolAnnotations = {
+// write_entry is not destructive: it only replaces the version the caller read, so it
+// never silently destroys others' work, and the hint would make clients gate every write.
+const WRITE: ToolAnnotations = {
   readOnlyHint: false,
   destructiveHint: false,
   openWorldHint: false,
 };
-const REPLACE: ToolAnnotations = { ...ADD, destructiveHint: true };
+const REMOVE: ToolAnnotations = { ...WRITE, destructiveHint: true };
 
 /** Drops undefined properties, for options typed with exactOptionalPropertyTypes. */
 function defined<T extends object>(
@@ -170,7 +172,7 @@ function liteblobServer(session: ConnectionSession, blob: string): McpServer {
           "The version you read, or 0 to create",
         ),
       }),
-      annotations: REPLACE,
+      annotations: WRITE,
     },
     ({ path, content, expected_version }) =>
       session.write(blob, path, content, expected_version),
@@ -186,7 +188,7 @@ function liteblobServer(session: ConnectionSession, blob: string): McpServer {
         path,
         content: z.string().describe("Text to append"),
       }),
-      annotations: ADD,
+      annotations: WRITE,
     },
     ({ path, content }) => session.append(blob, path, content),
   );
@@ -203,7 +205,7 @@ function liteblobServer(session: ConnectionSession, blob: string): McpServer {
           .optional()
           .describe("The version you read"),
       }),
-      annotations: REPLACE,
+      annotations: REMOVE,
     },
     ({ path, expected_version }) =>
       session.remove(blob, path, expected_version ?? null),
