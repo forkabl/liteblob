@@ -109,6 +109,7 @@ export const checks = [
         "text/plain; charset=utf-8",
       );
       assert.equal(read.headers.get("etag"), '"1"');
+      assert.equal(read.headers.get("cache-control"), "private, no-cache");
       assert.equal(
         read.headers.get("last-modified"),
         new Date(entry.updated_at).toUTCString(),
@@ -120,6 +121,7 @@ export const checks = [
         });
         assert.equal(cached.status, 304);
         assert.equal(cached.headers.get("etag"), '"1"');
+        assert.equal(cached.headers.get("cache-control"), "private, no-cache");
         assert.equal(await cached.text(), "");
       }
       assert.equal(

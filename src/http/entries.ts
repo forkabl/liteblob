@@ -120,6 +120,7 @@ entryRoutes.get("/blobs/:blob/entries/*", async (c) => {
   const tag = etag(entry.version);
   const headers = {
     "Content-Type": "text/plain; charset=utf-8",
+    "Cache-Control": "private, no-cache",
     ETag: tag,
     "Last-Modified": new Date(entry.updated_at).toUTCString(),
   };
