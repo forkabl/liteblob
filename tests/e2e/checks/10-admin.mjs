@@ -503,7 +503,12 @@ checks.push({
       ],
       {
         stdio: "ignore",
-        env: { ...process.env, WRANGLER_SEND_METRICS: "false" },
+        // A shell ADMIN_SECRET would override the isolated Worker's .dev.vars.
+        env: {
+          ...process.env,
+          ADMIN_SECRET: undefined,
+          WRANGLER_SEND_METRICS: "false",
+        },
       },
     );
     const exited = new Promise((resolve) => worker.once("exit", resolve));
