@@ -44,7 +44,7 @@ skills/review/SKILL.md
 - **Blob names:** `^[a-z0-9][a-z0-9-]{0,62}$`.
 - **Paths:** 1 to 512 bytes, characters `A-Z a-z 0-9 . _ - /`, no leading or trailing `/`, no empty, `.` or `..` segments.
 - **Content:** UTF-8 text, at most 1 MiB per entry.
-- **Version:** an integer that starts at 1 and increments on every change. Only the current version is kept.
+- **Version:** an integer that starts at 1 and increments on every change, including deletion. Versions never repeat for a path; re-creating an entry continues after its deleted version. Only the current version is kept.
 
 ### Concurrency
 

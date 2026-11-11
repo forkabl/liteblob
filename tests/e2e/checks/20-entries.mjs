@@ -1,3 +1,7 @@
+import {
+  Client,
+  StreamableHTTPClientTransport,
+} from "@modelcontextprotocol/client";
 import { assert, unique } from "../lib.mjs";
 
 const MAX_BYTES = 1024 * 1024;
@@ -104,6 +108,64 @@ export const checks = [
     },
   },
   {
+    name: "entries: versions never repeat after deletion and recreation",
+    async run(ctx) {
+      const { blob, request, write } = await setup(ctx);
+      const url = entryUrl(blob, "plan.md");
+      await expectJson(await write("plan.md", "originalsearchterm"), 201);
+      const staleTag = (await request(url)).headers.get("etag");
+      assert.equal((await request(url, { method: "DELETE" })).status, 204);
+      await ctx.expectProblem(await request(url), 404, "NOT_FOUND");
+      const staleMissing = await ctx.expectProblem(
+        await write("plan.md", "stale while deleted", 1),
+        412,
+        "CONFLICT",
+      );
+      assert.equal(staleMissing.current_version, 0);
+      assert.deepEqual(
+        await expectJson(await request(`/v1/blobs/${blob}/entries`)),
+        { entries: [], cursor: null },
+      );
+      assert.deepEqual(
+        await search(request, `/v1/blobs/${blob}/search`, "originalsearchterm"),
+        [],
+      );
+      assert.equal(
+        await (await request(`/v1/blobs/${blob}/export`)).text(),
+        "",
+      );
+      const stats = (
+        await expectJson(await ctx.admin("/v1/admin/blobs"))
+      ).blobs.find((item) => item.name === blob);
+      assert.equal(stats.entries, 0);
+      assert.equal(stats.bytes, 0);
+      const recreated = await expectJson(
+        await write("plan.md", "new owner content"),
+        201,
+      );
+      assert.equal(recreated.version, 3);
+      for (const method of ["PUT", "DELETE"]) {
+        const conflict = await ctx.expectProblem(
+          await request(url, {
+            method,
+            headers: { "If-Match": staleTag },
+            ...(method === "PUT" ? { body: "stale overwrite" } : {}),
+          }),
+          412,
+          "CONFLICT",
+        );
+        assert.equal(conflict.current_version, 3);
+      }
+      assert.equal(await (await request(url)).text(), "new owner content");
+      assert.equal((await request(url, { method: "DELETE" })).status, 204);
+      const appended = await expectJson(
+        await request(url, { method: "POST", body: "recreated by append" }),
+      );
+      assert.equal(appended.version, 5);
+      assert.equal(await (await request(url)).text(), "recreated by append");
+    },
+  },
+  {
     name: "entries: required and conflicting write preconditions",
     async run(ctx) {
       const { blob, request, write } = await setup(ctx);
@@ -178,6 +240,7 @@ export const checks = [
       const { blob, request, write } = await setup(ctx);
       const longPrefix = `${"x".repeat(70)}_/`;
       const paths = [
+        "notes",
         "notes/c.txt",
         "notes/a.txt",
         "notes/b.txt",
@@ -204,7 +267,13 @@ export const checks = [
         cursor = page.cursor;
       } while (cursor !== null);
       assert.deepEqual(listed, [...paths].sort());
-      for (const prefix of ["notes/", "note_", longPrefix]) {
+      for (const prefix of [
+        "notes",
+        "notes/",
+        "note_",
+        "note_x.txt",
+        longPrefix,
+      ]) {
         const params = new URLSearchParams({ prefix, limit: "1" });
         const found = [];
         let more;
@@ -233,6 +302,46 @@ export const checks = [
       const blobs = await expectJson(await request("/v1/blobs"));
       const record = blobs.blobs.find((item) => item.name === blob);
       assert.deepEqual(Object.keys(record).sort(), ["created_at", "name"]);
+    },
+  },
+  {
+    name: "entries: MCP rejects cursors that do not decode to valid paths",
+    async run(ctx) {
+      const { blob, machine, write } = await setup(ctx);
+      await expectJson(await write("cursor.txt", "content"), 201);
+      const client = new Client(
+        { name: "entries-cursor-e2e", version: "0.0.0" },
+        { versionNegotiation: { mode: { pin: "2026-07-28" } } },
+      );
+      await client.connect(
+        new StreamableHTTPClientTransport(new URL(`${ctx.url}/mcp`), {
+          requestInit: {
+            headers: { Authorization: `Bearer ${machine.token}` },
+          },
+        }),
+      );
+      try {
+        for (const cursor of [
+          "%%%",
+          "",
+          btoa("../invalid"),
+          btoa("a".repeat(513)),
+          btoa("a b"),
+        ]) {
+          const result = await client.callTool({
+            name: "list_entries",
+            arguments: { blob, cursor },
+          });
+          assert.equal(
+            result.isError,
+            true,
+            `cursor ${JSON.stringify(cursor)} must fail`,
+          );
+          assert.equal(result.structuredContent?.error?.code, "INVALID");
+        }
+      } finally {
+        await client.close();
+      }
     },
   },
   {
