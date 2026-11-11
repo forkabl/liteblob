@@ -60,7 +60,7 @@ export function context({ url, adminSecret }) {
       assert.equal(
         response.status,
         201,
-        `add machine: ${await response.text()}`,
+        `add machine: ${await response.clone().text()}`,
       );
       const body = await response.json();
       return {
