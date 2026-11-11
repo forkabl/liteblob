@@ -48,9 +48,13 @@ function page<T extends { path: string }>(rows: T[], limit: number) {
 }
 
 export class BlobStore extends DurableObject<Env> {
+  private destroyed = false;
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
+      this.destroyed = ctx.storage.kv.get<boolean>("destroyed") ?? false;
+      if (this.destroyed) return;
       ctx.storage.transactionSync(() => {
         const sql = ctx.storage.sql;
         sql.exec(
@@ -87,6 +91,7 @@ export class BlobStore extends DurableObject<Env> {
     cursor: string | null,
     limit: number,
   ): Result<EntryPage> {
+    if (this.destroyed) return fail("NOT_FOUND", "Blob not found");
     const decoded = after(cursor);
     if (!decoded.ok) return decoded;
     const inclusive = prefix > decoded.value;
@@ -105,6 +110,7 @@ export class BlobStore extends DurableObject<Env> {
   }
 
   read(path: string): Result<Entry> {
+    if (this.destroyed) return fail("NOT_FOUND", "Blob not found");
     const entry = this.current(path);
     return entry && !entry.deleted
       ? ok({ ...summary(entry), content: entry.content })
@@ -117,6 +123,7 @@ export class BlobStore extends DurableObject<Env> {
     expectedVersion: number,
     by: string,
   ): Result<EntrySummary> {
+    if (this.destroyed) return fail("NOT_FOUND", "Blob not found");
     return this.ctx.storage.transactionSync(() => {
       const current = this.current(path);
       const version = current && !current.deleted ? current.version : 0;
@@ -128,6 +135,7 @@ export class BlobStore extends DurableObject<Env> {
   }
 
   append(path: string, text: string, by: string): Result<EntrySummary> {
+    if (this.destroyed) return fail("NOT_FOUND", "Blob not found");
     return this.ctx.storage.transactionSync(() => {
       const current = this.current(path);
       return this.save(path, (current?.content ?? "") + text, by, current);
@@ -138,6 +146,7 @@ export class BlobStore extends DurableObject<Env> {
     path: string,
     expectedVersion: number | null,
   ): Result<{ path: string }> {
+    if (this.destroyed) return fail("NOT_FOUND", "Blob not found");
     return this.ctx.storage.transactionSync(() => {
       const current = this.current(path);
       if (!current || current.deleted)
@@ -161,6 +170,7 @@ export class BlobStore extends DurableObject<Env> {
   }
 
   search(query: string, limit: number): Result<SearchHit[]> {
+    if (this.destroyed) return fail("NOT_FOUND", "Blob not found");
     const terms = query.replaceAll("\0", " ").trim().split(/\s+/u);
     if (terms.length === 1 && terms[0] === "") {
       return fail("INVALID", "Search query is empty");
@@ -188,6 +198,7 @@ export class BlobStore extends DurableObject<Env> {
   }
 
   exportPage(cursor: string | null, limit: number): Result<ExportPage> {
+    if (this.destroyed) return fail("NOT_FOUND", "Blob not found");
     const decoded = after(cursor);
     if (!decoded.ok) return decoded;
     const rows = this.ctx.storage.sql.exec<EntryRow>(
@@ -213,6 +224,7 @@ export class BlobStore extends DurableObject<Env> {
   }
 
   stats(): BlobStats {
+    if (this.destroyed) return { entries: 0, bytes: 0 };
     return this.ctx.storage.sql
       .exec<{ entries: number; bytes: number }>(
         "SELECT COUNT(*) AS entries, COALESCE(SUM(size), 0) AS bytes FROM entries WHERE deleted = 0",
@@ -221,7 +233,12 @@ export class BlobStore extends DurableObject<Env> {
   }
 
   async destroy(): Promise<void> {
-    await this.ctx.storage.deleteAll();
+    if (this.destroyed) return;
+    this.destroyed = true;
+    await this.ctx.blockConcurrencyWhile(async () => {
+      await this.ctx.storage.deleteAll();
+      this.ctx.storage.kv.put("destroyed", true);
+    });
   }
 
   private current(path: string): StoredEntry | undefined {

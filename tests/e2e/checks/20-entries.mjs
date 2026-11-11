@@ -871,6 +871,64 @@ export const checks = [
     },
   },
   {
+    name: "entries: destroyed blob IDs reject requests that resolved before deletion",
+    async run(ctx) {
+      const { blob, request, write } = await setup(ctx);
+      await expectJson(await write("old.txt", "old content"), 201);
+      const storage = await localBlobStorage(ctx, blob);
+      if (!storage) return;
+      assert.equal(
+        (await ctx.admin(`/v1/admin/blobs/${blob}`, { method: "DELETE" }))
+          .status,
+        204,
+      );
+      // Restore only the stale registry reference to model a caller that already resolved it.
+      const { name, uid, created_at } = storage.record;
+      await storage.accountQuery(
+        "INSERT INTO blobs (name, uid, created_at) VALUES (?, ?, ?)",
+        [name, uid, created_at],
+      );
+      try {
+        for (const [path, options] of [
+          [entryUrl(blob, "old.txt"), {}],
+          [
+            entryUrl(blob, "new.txt"),
+            {
+              method: "PUT",
+              body: "orphan",
+              headers: { "If-None-Match": "*" },
+            },
+          ],
+          [entryUrl(blob, "old.txt"), { method: "POST", body: "orphan" }],
+          [entryUrl(blob, "old.txt"), { method: "DELETE" }],
+          [`/v1/blobs/${blob}/entries`, {}],
+          [`/v1/blobs/${blob}/search?q=old`, {}],
+          [`/v1/blobs/${blob}/export`, {}],
+        ]) {
+          const error = await ctx.expectProblem(
+            await request(path, options),
+            404,
+            "NOT_FOUND",
+          );
+          assert.equal(error.detail, "Blob not found");
+        }
+        const stats = (
+          await expectJson(await ctx.admin("/v1/admin/blobs"))
+        ).blobs.find((record) => record.name === blob);
+        assert.equal(stats.entries, 0);
+        assert.equal(stats.bytes, 0);
+        assert.deepEqual(
+          await storage.query(
+            "SELECT name FROM sqlite_master WHERE name IN ('entries', 'entry_search', 'schema_migrations')",
+          ),
+          [],
+        );
+      } finally {
+        await storage.accountQuery("DELETE FROM blobs WHERE name = ?", [blob]);
+      }
+    },
+  },
+  {
     name: "entries: deleting and re-creating a blob clears entries, search and statistics",
     async run(ctx) {
       const { blob, request, write } = await setup(ctx);
