@@ -1,5 +1,5 @@
 import { type Context, Hono } from "hono";
-import { machineSession } from "../auth";
+import { connectionSession } from "../auth";
 import { LIMITS, LiteblobError } from "../contracts";
 
 type EntryContext = Context<{ Bindings: Env }>;
@@ -108,17 +108,17 @@ function listOptions(c: EntryContext) {
 export const entryRoutes = new Hono<{ Bindings: Env }>();
 
 entryRoutes.get("/blobs", async (c) => {
-  const session = machineSession(c.req.raw, c.env);
+  const session = connectionSession(c.req.raw, c.env);
   return c.json({ blobs: await session.listBlobs() });
 });
 
 entryRoutes.get("/blobs/:blob/entries", async (c) => {
-  const session = machineSession(c.req.raw, c.env);
+  const session = connectionSession(c.req.raw, c.env);
   return c.json(await session.list(c.req.param("blob"), listOptions(c)));
 });
 
 entryRoutes.get("/blobs/:blob/entries/*", async (c) => {
-  const session = machineSession(c.req.raw, c.env);
+  const session = connectionSession(c.req.raw, c.env);
   const entry = await session.read(c.req.param("blob"), entryPath(c));
   const tag = etag(entry.version);
   const headers = {
@@ -140,7 +140,7 @@ entryRoutes.get("/blobs/:blob/entries/*", async (c) => {
 });
 
 entryRoutes.put("/blobs/:blob/entries/*", async (c) => {
-  const session = machineSession(c.req.raw, c.env);
+  const session = connectionSession(c.req.raw, c.env);
   const expected = expectedVersion(c.req.raw);
   const entry = await session.write(
     c.req.param("blob"),
@@ -155,7 +155,7 @@ entryRoutes.put("/blobs/:blob/entries/*", async (c) => {
 });
 
 entryRoutes.post("/blobs/:blob/entries/*", async (c) => {
-  const session = machineSession(c.req.raw, c.env);
+  const session = connectionSession(c.req.raw, c.env);
   const entry = await session.append(
     c.req.param("blob"),
     entryPath(c),
@@ -167,7 +167,7 @@ entryRoutes.post("/blobs/:blob/entries/*", async (c) => {
 });
 
 entryRoutes.delete("/blobs/:blob/entries/*", async (c) => {
-  const session = machineSession(c.req.raw, c.env);
+  const session = connectionSession(c.req.raw, c.env);
   const match = c.req.header("If-Match");
   await session.remove(
     c.req.param("blob"),
@@ -178,7 +178,7 @@ entryRoutes.delete("/blobs/:blob/entries/*", async (c) => {
 });
 
 entryRoutes.get("/blobs/:blob/search", async (c) => {
-  const session = machineSession(c.req.raw, c.env);
+  const session = connectionSession(c.req.raw, c.env);
   return c.json({
     hits: await session.search(c.req.query("q") ?? "", {
       blob: c.req.param("blob"),
@@ -188,7 +188,7 @@ entryRoutes.get("/blobs/:blob/search", async (c) => {
 });
 
 entryRoutes.get("/search", async (c) => {
-  const session = machineSession(c.req.raw, c.env);
+  const session = connectionSession(c.req.raw, c.env);
   return c.json({
     hits: await session.search(c.req.query("q") ?? "", {
       limit: Number(c.req.query("limit")),
@@ -197,7 +197,7 @@ entryRoutes.get("/search", async (c) => {
 });
 
 entryRoutes.get("/blobs/:blob/export", async (c) => {
-  const session = machineSession(c.req.raw, c.env);
+  const session = connectionSession(c.req.raw, c.env);
   const blob = c.req.param("blob");
   const entries = session.export(blob);
   // Resolve auth and the first page before sending headers so errors remain problems.

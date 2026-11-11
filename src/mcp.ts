@@ -1,4 +1,4 @@
-// The MCP endpoint. Tools call MachineSession methods only, so MCP and HTTP
+// The MCP endpoint. Tools call ConnectionSession methods only, so MCP and HTTP
 // share validation, auth and error codes. Stateless: one server per request.
 
 import {
@@ -10,9 +10,9 @@ import {
 } from "@modelcontextprotocol/server";
 import { Hono } from "hono";
 import { z } from "zod";
-import { machineSession } from "./auth";
+import { connectionSession } from "./auth";
 import { LIMITS, LiteblobError } from "./contracts";
-import type { MachineSession } from "./service";
+import type { ConnectionSession } from "./service";
 
 const INSTRUCTIONS = `Liteblob is a shared store of text entries, used by many agent sessions at once. A blob is a named set of entries addressed by paths like notes/plan.md.
 To change an entry: read it to get its version, then write_entry with that expected_version (0 creates a new entry). On a CONFLICT error, someone else changed it: re-read, merge your change into their content, and retry. Never retry with current_version without re-reading.
@@ -104,7 +104,7 @@ async function run<T>(
   }
 }
 
-function liteblobServer(session: MachineSession): McpServer {
+function liteblobServer(session: ConnectionSession): McpServer {
   const server = new McpServer(
     { name: "liteblob", version: "0.1.0" },
     { instructions: INSTRUCTIONS },
@@ -272,7 +272,7 @@ mcpRoutes.use("*", async (c, next) => {
 
 mcpRoutes.post("/", async (c) => {
   // Failing here, before the MCP handler, turns a bad token into an HTTP 401.
-  const session = machineSession(c.req.raw, c.env);
+  const session = connectionSession(c.req.raw, c.env);
   await session.whoami();
   // The handler holds no state, so building it per request is cheap and lets
   // every tool close over the authenticated session.

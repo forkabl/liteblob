@@ -51,12 +51,15 @@ adminRoutes.delete("/blobs/:blob", async (c) => {
   await (await adminSession(c)).deleteBlob(c.req.param("blob"));
   return c.body(null, 204);
 });
-adminRoutes.get("/machines", async (c) =>
-  c.json({ machines: await (await adminSession(c)).listMachines() }),
+adminRoutes.get("/connections", async (c) =>
+  c.json({ connections: await (await adminSession(c)).listConnections() }),
 );
-adminRoutes.post("/machines", async (c) => {
+adminRoutes.post("/blobs/:blob/connections", async (c) => {
   const session = await adminSession(c);
-  const result = await session.addMachine(await field(c.req.raw, "label"));
+  const result = await session.addConnection(
+    c.req.param("blob"),
+    await field(c.req.raw, "label"),
+  );
   return c.json(
     {
       ...result,
@@ -65,7 +68,7 @@ adminRoutes.post("/machines", async (c) => {
     201,
   );
 });
-adminRoutes.delete("/machines/:id", async (c) => {
-  await (await adminSession(c)).revokeMachine(c.req.param("id"));
+adminRoutes.delete("/connections/:id", async (c) => {
+  await (await adminSession(c)).revokeConnection(c.req.param("id"));
   return c.body(null, 204);
 });

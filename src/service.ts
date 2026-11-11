@@ -4,6 +4,7 @@
 import {
   type BlobSearchHit,
   type BlobStats,
+  type Connection,
   checkBlobName,
   checkContent,
   checkPath,
@@ -13,7 +14,6 @@ import {
   type ExportPage,
   LIMITS,
   LiteblobError,
-  type Machine,
   unwrap,
 } from "./contracts";
 
@@ -42,35 +42,45 @@ function checkVersion(version: number): number {
 }
 
 /**
- * Operations available to a machine token. Every call verifies the token
- * before validating anything else, so an unknown token always gets 401.
+ * Operations available to a connection token. A token is scoped to one blob;
+ * any other blob name gets NOT_FOUND, exactly like a blob that does not exist.
+ * Every call verifies the token before validating anything else, so an
+ * unknown token always gets 401.
  */
-export class MachineSession {
+export class ConnectionSession {
   constructor(
     private readonly env: Env,
     private readonly token: string,
   ) {}
 
+  private async authorize() {
+    return unwrap(await account(this.env).authorize(this.token));
+  }
+
   private async open(blob: string) {
-    const name = checkBlobName(blob);
-    const auth = unwrap(
-      await account(this.env).authorize(this.token, name.ok ? blob : null),
-    );
-    unwrap(name);
-    if (!auth.blob)
+    const auth = await this.authorize();
+    unwrap(checkBlobName(blob));
+    if (blob !== auth.blob.name)
       throw new LiteblobError("NOT_FOUND", `Blob '${blob}' not found`);
-    return { stub: store(this.env, auth.blob.uid), machineId: auth.machine.id };
+    return {
+      stub: store(this.env, auth.blob.uid),
+      connectionId: auth.connection.id,
+    };
   }
 
-  /** Verifies the token without touching a blob. */
-  async whoami(): Promise<{ id: string; label: string }> {
-    return unwrap(await account(this.env).authorize(this.token, null)).machine;
+  /** Verifies the token and names the blob it is scoped to. */
+  async whoami(): Promise<{
+    connection: { id: string; label: string };
+    blob: string;
+  }> {
+    const auth = await this.authorize();
+    return { connection: auth.connection, blob: auth.blob.name };
   }
 
+  /** The one blob this token can use, as a list for API symmetry. */
   async listBlobs(): Promise<{ name: string; created_at: string }[]> {
-    await this.whoami();
-    const blobs = await account(this.env).listBlobs();
-    return blobs.map(({ name, created_at }) => ({ name, created_at }));
+    const { blob } = await this.authorize();
+    return [{ name: blob.name, created_at: blob.created_at }];
   }
 
   async list(
@@ -99,11 +109,13 @@ export class MachineSession {
     content: string,
     expectedVersion: number,
   ): Promise<EntrySummary> {
-    const { stub, machineId } = await this.open(blob);
+    const { stub, connectionId } = await this.open(blob);
     unwrap(checkPath(path));
     unwrap(checkContent(content));
     checkVersion(expectedVersion);
-    return unwrap(await stub.write(path, content, expectedVersion, machineId));
+    return unwrap(
+      await stub.write(path, content, expectedVersion, connectionId),
+    );
   }
 
   async append(
@@ -111,10 +123,10 @@ export class MachineSession {
     path: string,
     text: string,
   ): Promise<EntrySummary> {
-    const { stub, machineId } = await this.open(blob);
+    const { stub, connectionId } = await this.open(blob);
     unwrap(checkPath(path));
     unwrap(checkContent(text));
-    return unwrap(await stub.append(path, text, machineId));
+    return unwrap(await stub.append(path, text, connectionId));
   }
 
   async remove(
@@ -128,37 +140,18 @@ export class MachineSession {
     return unwrap(await stub.remove(path, expectedVersion));
   }
 
-  /** Searches one blob, or every blob when `blob` is omitted. */
+  /** Searches the token's blob. */
   async search(
     query: string,
     options: { blob?: string; limit?: number } = {},
   ): Promise<BlobSearchHit[]> {
     const limit = clamp(options.limit, LIMITS.searchDefault, LIMITS.searchMax);
-    const checkQuery = () => {
-      if (query.trim() === "")
-        throw new LiteblobError("INVALID", "Search query is empty");
-    };
-    if (options.blob !== undefined) {
-      const { stub } = await this.open(options.blob);
-      checkQuery();
-      const hits = unwrap(await stub.search(query, limit));
-      return hits.map((hit) => ({ blob: options.blob as string, ...hit }));
-    }
-    await this.whoami();
-    checkQuery();
-    const blobs = await account(this.env).listBlobs();
-    const results = await Promise.all(
-      blobs.map(async (record) => {
-        const hits = unwrap(
-          await store(this.env, record.uid).search(query, limit),
-        );
-        return hits.map((hit) => ({ blob: record.name, ...hit }));
-      }),
-    );
-    return results
-      .flat()
-      .sort((a, b) => a.rank - b.rank)
-      .slice(0, limit);
+    const blob = options.blob ?? (await this.whoami()).blob;
+    const { stub } = await this.open(blob);
+    if (query.trim() === "")
+      throw new LiteblobError("INVALID", "Search query is empty");
+    const hits = unwrap(await stub.search(query, limit));
+    return hits.map((hit) => ({ blob, ...hit }));
   }
 
   /** Yields every entry, page by page, for NDJSON export. */
@@ -178,13 +171,17 @@ export class AdminSession {
   constructor(private readonly env: Env) {}
 
   async listBlobs(): Promise<
-    ({ name: string; created_at: string } & BlobStats)[]
+    ({ name: string; created_at: string; connections: number } & BlobStats)[]
   > {
-    const blobs = await account(this.env).listBlobs();
+    const [blobs, connections] = await Promise.all([
+      account(this.env).listBlobs(),
+      account(this.env).listConnections(),
+    ]);
     return Promise.all(
       blobs.map(async ({ name, uid, created_at }) => ({
         name,
         created_at,
+        connections: connections.filter((c) => c.blob === name).length,
         ...(await store(this.env, uid).stats()),
       })),
     );
@@ -198,6 +195,7 @@ export class AdminSession {
     return { name: record.name, created_at: record.created_at };
   }
 
+  /** Deletes the blob, its entries and every connection to it. */
   async deleteBlob(name: string): Promise<{ name: string }> {
     unwrap(checkBlobName(name));
     const record = unwrap(await account(this.env).deleteBlob(name));
@@ -205,13 +203,15 @@ export class AdminSession {
     return { name: record.name };
   }
 
-  async listMachines(): Promise<Machine[]> {
-    return account(this.env).listMachines();
+  async listConnections(): Promise<Connection[]> {
+    return account(this.env).listConnections();
   }
 
-  async addMachine(
+  async addConnection(
+    blob: string,
     label: string,
-  ): Promise<{ machine: Machine; token: string }> {
+  ): Promise<{ connection: Connection; token: string }> {
+    unwrap(checkBlobName(blob));
     const trimmed = label.trim();
     if (trimmed.length === 0 || trimmed.length > LIMITS.labelMax) {
       throw new LiteblobError(
@@ -219,10 +219,10 @@ export class AdminSession {
         `Labels are 1-${LIMITS.labelMax} characters`,
       );
     }
-    return unwrap(await account(this.env).addMachine(trimmed));
+    return unwrap(await account(this.env).addConnection(blob, trimmed));
   }
 
-  async revokeMachine(id: string): Promise<Machine> {
-    return unwrap(await account(this.env).revokeMachine(id));
+  async revokeConnection(id: string): Promise<Connection> {
+    return unwrap(await account(this.env).revokeConnection(id));
   }
 }

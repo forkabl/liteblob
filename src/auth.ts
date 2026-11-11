@@ -1,6 +1,6 @@
 import type { Context } from "hono";
 import { LiteblobError, parseToken } from "./contracts";
-import { AdminSession, MachineSession } from "./service";
+import { AdminSession, ConnectionSession } from "./service";
 
 const encoder = new TextEncoder();
 
@@ -69,14 +69,14 @@ export async function adminSession(
   return new AdminSession(c.env);
 }
 
-/** A session for a machine token. Malformed tokens fail here; unknown or revoked ones on first use. */
-export function machineSession(request: Request, env: Env): MachineSession {
+/** A session for a connection token. Malformed tokens fail here; unknown or revoked ones on first use. */
+export function connectionSession(
+  request: Request,
+  env: Env,
+): ConnectionSession {
   const token = bearer(request);
   if (token === null || parseToken(token) === null) {
-    throw new LiteblobError(
-      "UNAUTHORIZED",
-      "A valid machine token is required",
-    );
+    throw new LiteblobError("UNAUTHORIZED", "A valid token is required");
   }
-  return new MachineSession(env, token);
+  return new ConnectionSession(env, token);
 }

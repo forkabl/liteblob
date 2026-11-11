@@ -5,14 +5,14 @@
 
 ## Goal
 
-A personal, self-hosted store that every agent session on every machine can attach to. You deploy it once to your own Cloudflare account. You add a machine with one command. From then on, Claude Code and Codex on that machine can read, write, and search your blobs over MCP.
+A personal, self-hosted store that every agent session on every machine can attach to. You deploy it once to your own Cloudflare account. You connect a machine to a blob with one command. From then on, Claude Code and Codex on that machine can read, write, and search that blob over MCP.
 
 Longer term, blobs become the unit you share across people and organizations. The POC is single-owner.
 
 ## What the POC proves
 
 1. One-click (or one-command) deploy to a fresh Cloudflare account.
-2. One command adds a machine; its agents see the MCP tools without further setup.
+2. One command connects a machine to a blob; its agents see the MCP tools without further setup.
 3. Two agent sessions share a blob, find each other's work by search, and never silently lose a write.
 4. Data survives redeploys.
 
@@ -23,10 +23,10 @@ One Worker deployment with two Durable Object classes.
 | Piece | Instances | Responsibility |
 |---|---|---|
 | **Worker** (stateless) | 1 deployment | Routing, auth, HTTP API, MCP endpoint, admin console, `install.sh` |
-| **`Account` DO** | 1 (`idFromName("account")`) | Blob registry (name to internal id), machine tokens (hashed) |
+| **`Account` DO** | 1 (`idFromName("account")`) | Blob registry (name to internal id), blob-scoped connection tokens (hashed) |
 | **`BlobStore` DO** | 1 per blob (`idFromName(blob.uid)`) | Entries, versions, FTS5 search |
 
-- A request with a machine token makes one call to `Account` (verify the token and resolve the blob name) and then one call to the `BlobStore` DO.
+- A request with a connection token makes one call to `Account` (verify the token and resolve its blob) and then one call to the `BlobStore` DO.
 - Each blob has a random internal `uid`. Deleting a blob removes its registry row first, then wipes its DO with `deleteAll()`. Re-creating the same name gets a new `uid`, so stale data can never reappear.
 - DOs are called through JS RPC, not `fetch`.
 - All writes inside a DO run in `transactionSync`.
@@ -57,25 +57,25 @@ skills/review/SKILL.md
 Single owner, no roles.
 
 - **Admin secret:** a Worker secret, `ADMIN_SECRET`, set at deploy time. It unlocks the admin console and the admin API.
-- **Machine tokens:** created in the console, one per machine, with a label (for example `macbook`). Each token can read and write every blob. Revoking one machine does not affect the others.
-- **Token format:** `lb_<id>_<secret>`, where `id` is 16 hex characters and `secret` is 43 base64url characters (32 random bytes). Only the SHA-256 of the full token is stored. The `id` is shown in the console and recorded as `updated_by` label on writes.
+- **Connections:** a connection is a token scoped to exactly one blob, created from that blob's **Connect** action with a label (usually the machine, for example `macbook`). It can read and write only that blob; any other blob name gets `404`, exactly like a blob that does not exist. A machine that needs two blobs gets two connections. Revoking one connection does not affect the others, and deleting a blob revokes all its connections. Sharing a blob means handing over one of its connect commands.
+- **Token format:** `lb_<id>_<secret>`, where `id` is 16 hex characters and `secret` is 43 base64url characters (32 random bytes). Only the SHA-256 of the full token is stored. The `id` is shown in the console and recorded as `updated_by` on writes.
 - Missing, malformed, unknown, and revoked tokens all get the same `401`.
 
 ## HTTP API
 
 JSON in and out, except entry bodies, which are raw text. Errors use RFC 9457 problem details (`application/problem+json`) with an extra `code` field and, for conflicts, `current_version`.
 
-### Machine token (`Authorization: Bearer lb_...`)
+### Connection token (`Authorization: Bearer lb_...`)
 
 ```text
-GET    /v1/blobs                              list blobs
+GET    /v1/blobs                              the token's blob (a one-item list)
 GET    /v1/blobs/:blob/entries?prefix=&cursor=&limit=   list entries (max 200 per page)
 GET    /v1/blobs/:blob/entries/<path>         read; body = content, ETag = "<version>"
 PUT    /v1/blobs/:blob/entries/<path>         write; If-Match: "<version>" or If-None-Match: *
 POST   /v1/blobs/:blob/entries/<path>         append; body = text to append
 DELETE /v1/blobs/:blob/entries/<path>         delete; If-Match optional
 GET    /v1/blobs/:blob/search?q=&limit=       search one blob (max 50)
-GET    /v1/search?q=&limit=                   search all blobs
+GET    /v1/search?q=&limit=                   search the token's blob
 GET    /v1/blobs/:blob/export                 all entries as NDJSON
 ```
 
@@ -85,47 +85,47 @@ GET    /v1/blobs/:blob/export                 all entries as NDJSON
 ### Admin (`Authorization: Bearer <ADMIN_SECRET>`)
 
 ```text
-GET    /v1/admin/blobs                        list blobs with entry count and size
-POST   /v1/admin/blobs        {name}          create blob
-DELETE /v1/admin/blobs/:blob                  delete blob and all its entries
-GET    /v1/admin/machines                     list machines (id, label, created, last used)
-POST   /v1/admin/machines     {label}         add machine; returns the token once and the install command
-DELETE /v1/admin/machines/:id                 revoke machine
+GET    /v1/admin/blobs                              list blobs with entry count, size and connection count
+POST   /v1/admin/blobs                {name}        create blob
+DELETE /v1/admin/blobs/:blob                        delete blob, its entries and its connections
+POST   /v1/admin/blobs/:blob/connections {label}    connect; returns the token once and the install command
+GET    /v1/admin/connections                        list connections (id, label, blob, created, last used)
+DELETE /v1/admin/connections/:id                    revoke connection
 ```
 
-The machine creation response includes `install_command`, which contains a secret. Keep it out of shell history: use a leading space with `HISTCONTROL=ignorespace` or `ignoreboth`, or delete the history line.
+The connection response includes `install_command`, which contains a secret. Keep it out of shell history: use a leading space with `HISTCONTROL=ignorespace` or `ignoreboth`, or delete the history line.
 
 ### Other routes
 
 ```text
 GET    /admin           admin console (HTTP Basic auth, password = ADMIN_SECRET)
 GET    /install.sh      install script (public, contains no secrets)
-POST   /mcp             MCP endpoint (machine token)
+POST   /mcp             MCP endpoint for the token's blob
 GET    /healthz         liveness
 ```
 
 ## MCP
 
-- One server per deployment. Every entry tool takes a `blob` argument.
-- Tools: `list_blobs`, `list_entries`, `read_entry`, `write_entry`, `append_entry`, `delete_entry`, `search`. `search` covers all blobs unless `blob` is given.
+- One MCP server per connection, so one per blob on each machine. The token decides the blob; no tool takes a `blob` argument, so agents never choose where to save.
+- Tools: `list_entries`, `read_entry`, `write_entry`, `append_entry`, `delete_entry`, `search`. The server instructions name the blob.
 - Built on `@modelcontextprotocol/server` 2.4.0 `createMcpHandler` in stateless mode, serving both the 2026-07-28 protocol and the 2025-era stateless fallback.
-- Auth is the machine token as a static bearer header. No OAuth.
+- Auth is the connection token as a static bearer header. No OAuth.
 - Read tools carry `readOnlyHint`; `delete_entry` carries `destructiveHint`. Domain errors (`CONFLICT`, `NOT_FOUND`, ...) return as tool results with `isError: true` and `structuredContent.error`.
 - MCP and HTTP call the same service layer (`src/service.ts`).
 
-## Adding a machine
+## Connecting a machine to a blob
 
-The console's "Add machine" form returns a one-liner:
+A blob's **Connect** action in the console asks for a label and returns a one-liner:
 
 ```sh
 curl -fsSL https://<worker>/install.sh | sh -s -- lb_<id>_<secret>
 ```
 
-The script registers the MCP server at user scope in Claude Code and Codex, if each is installed, replacing any previous `liteblob` entry. It then verifies the token against `/v1/blobs` and prints what it configured.
+The script verifies the token against `/v1/blobs`, which also names its blob, then registers an MCP server named `liteblob-<blob>` at user scope in Claude Code and Codex, if each is installed. It replaces an existing entry for the same blob and leaves other `liteblob-*` entries alone, so one machine can hold several blobs.
 
 ## Admin console
 
-One server-rendered HTML page, no framework, no build step, no client-side JavaScript beyond what forms need. It lists blobs (create, delete) and machines (add, revoke). Adding a machine shows the token and the install command once. State-changing requests check that `Origin` matches the Worker's origin.
+One server-rendered HTML page, no framework, no build step, no client-side JavaScript beyond what forms need. It lists blobs (create, connect, delete) and connections (revoke). Connecting shows the install command once. Deleting and revoking go through a confirmation page. State-changing requests check that `Origin` matches the Worker's origin.
 
 ## Deploy
 
@@ -143,7 +143,7 @@ Scripts in `tests/e2e/` run against `wrangler dev` or a deployed URL (`LITEBLOB_
 
 **Gate A, local (`wrangler dev`):**
 
-1. Admin creates a blob and a machine; the machine token works and the admin secret does not work as a machine token (and vice versa).
+1. Admin creates a blob and a connection; the token works for that blob only, and the admin secret does not work as a connection token (and vice versa).
 2. Write, read, list, search, append, delete, and export through HTTP and through MCP (official MCP client) give the same results.
 3. Two concurrent writes with the same `expected_version`: exactly one succeeds, the other gets `CONFLICT`.
 4. Fifty concurrent appends to one entry: all fifty lines present.
