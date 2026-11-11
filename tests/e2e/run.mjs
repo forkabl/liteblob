@@ -50,7 +50,12 @@ async function startLocal() {
     {
       cwd: root,
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, WRANGLER_SEND_METRICS: "false" },
+      // A shell ADMIN_SECRET would override the isolated Worker's .dev.vars.
+      env: {
+        ...process.env,
+        ADMIN_SECRET: undefined,
+        WRANGLER_SEND_METRICS: "false",
+      },
     },
   );
   let log = "";

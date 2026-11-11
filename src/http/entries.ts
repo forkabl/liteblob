@@ -5,6 +5,9 @@ import { LIMITS, LiteblobError } from "../contracts";
 type EntryContext = Context<{ Bindings: Env }>;
 const encoder = new TextEncoder();
 const etag = (version: number) => `"${version}"`;
+// Cloudflare weakens the ETag of responses it compresses (W/"2"), and a weak tag
+// never satisfies If-Match. no-transform keeps version tags strong.
+const VERSIONED_WRITE = "no-store, no-transform";
 
 function entryPath(c: EntryContext): string {
   // Workerd preserves dot segments in Request.url; URL would normalize them away.
@@ -120,7 +123,7 @@ entryRoutes.get("/blobs/:blob/entries/*", async (c) => {
   const tag = etag(entry.version);
   const headers = {
     "Content-Type": "text/plain; charset=utf-8",
-    "Cache-Control": "private, no-cache",
+    "Cache-Control": "private, no-cache, no-transform",
     ETag: tag,
     "Last-Modified": new Date(entry.updated_at).toUTCString(),
   };
@@ -146,6 +149,7 @@ entryRoutes.put("/blobs/:blob/entries/*", async (c) => {
     expected,
   );
   c.header("ETag", etag(entry.version));
+  c.header("Cache-Control", VERSIONED_WRITE);
   if (expected === 0) c.header("Location", new URL(c.req.url).pathname);
   return c.json(entry, expected === 0 ? 201 : 200);
 });
@@ -158,6 +162,7 @@ entryRoutes.post("/blobs/:blob/entries/*", async (c) => {
     await content(c.req.raw),
   );
   c.header("ETag", etag(entry.version));
+  c.header("Cache-Control", VERSIONED_WRITE);
   return c.json(entry);
 });
 
