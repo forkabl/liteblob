@@ -205,8 +205,12 @@ export const checks = [
       await call(client, "delete_entry", { path, expected_version: 2 });
       await call(client, "delete_entry", { path: "log.md" });
       await callError(client, "read_entry", { path }, "NOT_FOUND");
+      const none = await call(client, "list_entries", { prefix: "zzz/" });
+      assert.deepEqual(none.entries, []);
+      assert.match(none.note, /^No entries in '.+' start with 'zzz\/'\.$/);
       const empty = await call(client, "list_entries", {});
       assert.deepEqual(empty.entries, []);
+      assert.match(empty.note, /^The blob '.+' is empty\. Use write_entry/);
       await client.close();
     },
   ),
