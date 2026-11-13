@@ -144,7 +144,16 @@ function liteblobServer(session: ConnectionSession, blob: string): McpServer {
       }),
       annotations: READ,
     },
-    (options) => session.list(blob, defined(options)),
+    async (options) => {
+      const page = await session.list(blob, defined(options));
+      if (page.entries.length > 0 || options.cursor !== undefined) return page;
+      // An empty list reads like a broken connection to an agent, so say why.
+      const note =
+        options.prefix === undefined || options.prefix === ""
+          ? `The blob '${blob}' is empty. Use write_entry or append_entry to add an entry.`
+          : `No entries in '${blob}' start with '${options.prefix}'.`;
+      return { ...page, note };
+    },
   );
 
   tool(
