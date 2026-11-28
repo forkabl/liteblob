@@ -1,5 +1,12 @@
 import { Hono } from "hono";
-import { isAdmin } from "./auth";
+import { bodyLimit } from "hono/body-limit";
+import {
+  endAdminSession,
+  hasAdminSession,
+  isAdminSecret,
+  isLoopbackHttp,
+  startAdminSession,
+} from "./auth";
 import { LiteblobError } from "./contracts";
 import { problem } from "./http/problem";
 import { AdminSession } from "./service";
@@ -36,6 +43,10 @@ a{color:inherit}
 .brand{display:inline-flex;align-items:center;gap:8px;font-size:15px;font-weight:500;letter-spacing:-.02em;text-decoration:none}
 .brand svg{display:block;width:20px;height:20px}
 .host{overflow:hidden;color:var(--muted);font:12px var(--mono);text-overflow:ellipsis;white-space:nowrap}
+.bar-actions{display:flex;align-items:center;gap:16px;min-width:0}
+.bar-actions form{flex:none;margin:0}
+.login{max-width:360px;margin:32px auto 0}
+.login .actions button{width:100%}
 main{max-width:640px;margin:0 auto;padding:32px 24px 64px}
 section+section{margin-top:40px}
 h1{margin:0 0 8px;font-size:20px;font-weight:500;letter-spacing:-.02em}
@@ -71,14 +82,32 @@ h1 .blob{font-family:var(--mono);font-size:.9em;letter-spacing:0}
 .command{margin:16px 0 0;padding:12px 14px;border:1px solid var(--line);background:var(--soft);font:13px/1.6 var(--mono);white-space:pre-wrap;word-break:break-all;user-select:all}
 .note{margin-top:8px;color:var(--muted);font-size:13px}
 .note code{font:12px var(--mono)}
+.field{margin-top:20px}
+.field>label{display:block;margin-bottom:6px;color:var(--fg);font-weight:500}
+.field input{display:block;width:100%;flex:none}
+.notice{margin-top:16px;padding:10px 14px;border:1px solid var(--danger);color:var(--danger)}
 @media(max-width:560px){.bar{padding:0 16px}main{padding:24px 16px 48px}li{flex-wrap:wrap;gap:4px 12px}.meta{margin-left:0;order:3;flex-basis:100%}.links,.meta+.remove{margin-left:auto}}
 `;
 
-function page(title: string, host: string, content: string): string {
+function page(
+  title: string,
+  host: string,
+  content: string,
+  headerActions = "",
+): string {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)} | Liteblob</title><style>${STYLE}</style></head>
-<body><header class="bar"><a class="brand" href="/admin">${MARK}<span>Liteblob</span></a><span class="host">${escapeHtml(host)}</span></header><main>${content}</main></body></html>`;
+<body><header class="bar"><a class="brand" href="/admin">${MARK}<span>Liteblob</span></a><div class="bar-actions"><span class="host">${escapeHtml(host)}</span>${headerActions}</div></header><main>${content}</main></body></html>`;
 }
+
+/** A page for a signed-in admin, with a Sign out button in the header. */
+const adminPage = (host: string, title: string, content: string): string =>
+  page(
+    title,
+    host,
+    content,
+    '<form method="post" action="/admin/logout"><button class="quiet" type="submit">Sign out</button></form>',
+  );
 
 const hostOf = (url: string): string => new URL(url).host;
 
@@ -101,17 +130,50 @@ const entries = (count: number): string =>
   `${count} ${count === 1 ? "entry" : "entries"}`;
 
 async function formField(request: Request, name: string): Promise<string> {
+  return (await formFields(request))(name);
+}
+
+/** Reads a form once. Each field must appear exactly once as a string, unless it is optional and absent. */
+async function formFields(
+  request: Request,
+): Promise<(name: string, fallback?: string) => string> {
   let form: FormData;
   try {
     form = await request.formData();
   } catch {
     throw new LiteblobError("INVALID", "A valid form is required");
   }
-  const values = form.getAll(name);
-  if (values.length !== 1 || typeof values[0] !== "string") {
-    throw new LiteblobError("INVALID", `${name} must be a string`);
-  }
-  return values[0];
+  return (name, fallback) => {
+    const values = form.getAll(name);
+    if (values.length === 0 && fallback !== undefined) return fallback;
+    if (values.length !== 1 || typeof values[0] !== "string") {
+      throw new LiteblobError("INVALID", `${name} must be a string`);
+    }
+    return values[0];
+  };
+}
+
+/** Keep post-login navigation on this console, including for untrusted form values. */
+function returnPath(value: string, url: string): string {
+  const origin = new URL(url).origin;
+  try {
+    const target = new URL(value, origin);
+    if (
+      target.origin === origin &&
+      (target.pathname === "/admin" || target.pathname.startsWith("/admin/")) &&
+      !/^\/admin\/(login|logout)\/?$/.test(target.pathname)
+    )
+      return target.pathname + target.search;
+  } catch {}
+  return "/admin";
+}
+
+function loginPage(host: string, next: string, error = ""): string {
+  return page(
+    "Sign in",
+    host,
+    `<section class="login" aria-labelledby="login-title"><h1 id="login-title">Sign in to Liteblob</h1><p>Enter your admin password to manage blobs and connections.</p><form method="post" action="/admin/login"><input type="hidden" name="next" value="${escapeHtml(next)}"><div class="field"><label for="password">Admin password</label><input id="password" name="password" type="password" autocomplete="current-password" required autofocus${error ? ' aria-invalid="true" aria-describedby="login-error"' : ""}></div>${error ? `<p class="notice" id="login-error" role="alert">${escapeHtml(error)}</p>` : ""}<div class="actions"><button type="submit">Sign in</button></div></form></section>`,
+  );
 }
 
 function errorPage(host: string, title: string, message: string): string {
@@ -134,22 +196,10 @@ consoleRoutes.use("*", async (c, next) => {
     c.header("Referrer-Policy", "same-origin");
   };
   secure();
-  const host = hostOf(c.req.url);
-  if (
-    !/^Basic\s/i.test(c.req.header("Authorization") ?? "") ||
-    !(await isAdmin(c.req.raw, c.env))
-  ) {
-    const response = problem(
-      new LiteblobError("UNAUTHORIZED", "Admin password required"),
-      {
-        "WWW-Authenticate": 'Basic realm="Liteblob admin", charset="UTF-8"',
-      },
-    );
-    response.headers.set("Content-Type", "text/html; charset=utf-8");
-    return c.newResponse(
-      errorPage(host, "Sign in required", "Admin password required"),
-      response,
-    );
+  const url = new URL(c.req.url);
+  if (url.protocol === "http:" && !isLoopbackHttp(url)) {
+    url.protocol = "https:";
+    return c.redirect(url.href, 308);
   }
   if (c.req.method !== "GET" && c.req.method !== "HEAD") {
     // Browsers set Sec-Fetch-Site themselves and pages cannot forge it, so it
@@ -158,11 +208,11 @@ consoleRoutes.use("*", async (c, next) => {
     const valid =
       site !== undefined
         ? site === "same-origin"
-        : c.req.header("Origin") === new URL(c.req.url).origin;
+        : c.req.header("Origin") === url.origin;
     if (!valid) {
       return c.html(
         errorPage(
-          host,
+          url.host,
           "Submission blocked",
           "A same-origin form submission is required",
         ),
@@ -172,6 +222,65 @@ consoleRoutes.use("*", async (c, next) => {
   }
   await next();
   secure();
+});
+
+consoleRoutes.get("/login", async (c) => {
+  const next = returnPath(c.req.query("next") ?? "/admin", c.req.url);
+  if (await hasAdminSession(c)) return c.redirect(next, 303);
+  return c.html(loginPage(hostOf(c.req.url), next));
+});
+
+consoleRoutes.post(
+  "/login",
+  bodyLimit({
+    maxSize: 8192,
+    onError: (c) =>
+      c.html(
+        loginPage(
+          hostOf(c.req.url),
+          "/admin",
+          "The sign-in request is too large. Please try again.",
+        ),
+        413,
+      ),
+  }),
+  async (c) => {
+    const field = await formFields(c.req.raw);
+    const next = returnPath(field("next", "/admin"), c.req.url);
+    if (!(await isAdminSecret(field("password"), c.env)))
+      return c.html(
+        loginPage(
+          hostOf(c.req.url),
+          next,
+          "Incorrect password. Please try again.",
+        ),
+        401,
+      );
+    await startAdminSession(c);
+    return c.redirect(next, 303);
+  },
+);
+
+// Signing out also works after expiry, and never relies on a browser auth cache.
+consoleRoutes.post("/logout", (c) => {
+  endAdminSession(c);
+  return c.redirect("/admin/login", 303);
+});
+
+consoleRoutes.use("*", async (c, next) => {
+  if (!(await hasAdminSession(c))) {
+    const target =
+      c.req.method === "GET" || c.req.method === "HEAD"
+        ? returnPath(c.req.url, c.req.url)
+        : "/admin";
+    return c.redirect(
+      target === "/admin"
+        ? "/admin/login"
+        : `/admin/login?next=${encodeURIComponent(target)}`,
+      303,
+    );
+  }
+  await next();
 });
 
 consoleRoutes.onError((error, c) => {
@@ -201,9 +310,9 @@ function commandPage(
   token: string,
 ): string {
   const command = `curl -fsSL ${new URL(url).origin}/install.sh | sh -s -- ${token}`;
-  return page(
-    `Connected ${blob}`,
+  return adminPage(
     hostOf(url),
+    `Connected ${blob}`,
     `<h1>Connect <span class="blob">${escapeHtml(blob)}</span></h1><p>Run this on <strong>${escapeHtml(label)}</strong>. It adds a <code class="blob">liteblob-${escapeHtml(blob)}</code> MCP server to Claude Code and Codex with access to this blob only. Copy it now, it will not be shown again.</p><pre class="command">${escapeHtml(command)}</pre><p class="note">It contains a secret. Start the line with a space to keep it out of shell history (needs <code>HISTCONTROL=ignorespace</code>).</p><div class="actions"><a class="button" href="/admin">Done</a></div>`,
   );
 }
@@ -239,9 +348,9 @@ consoleRoutes.get("/", async (c) => {
       .join("") ||
     '<li class="empty">No connections yet. Use Connect on a blob.</li>';
   return c.html(
-    page(
-      "Admin",
+    adminPage(
       hostOf(c.req.url),
+      "Admin",
       `<section aria-labelledby="blobs"><h2 id="blobs">Blobs</h2><form class="add" method="post" action="/admin/blobs"><input name="name" aria-label="New blob name" placeholder="new-blob-name" pattern="[a-z0-9][a-z0-9-]{0,62}" maxlength="63" autocomplete="off" required><button type="submit">Create</button></form><ul>${blobRows}</ul></section>
 <section aria-labelledby="connections"><h2 id="connections">Connections</h2><ul>${connectionRows}</ul></section>`,
     ),
@@ -257,9 +366,9 @@ consoleRoutes.get("/blobs/:blob/connect", async (c) => {
   const blob = await findBlob(c.env, c.req.param("blob"));
   const name = escapeHtml(blob.name);
   return c.html(
-    page(
-      `Connect ${blob.name}`,
+    adminPage(
       hostOf(c.req.url),
+      `Connect ${blob.name}`,
       `<h1>Connect <span class="blob">${name}</span></h1><p>Name the machine you will run the command on. The command only grants access to this blob.</p><form class="add spaced" method="post" action="/admin/blobs/${name}/connections"><input name="label" aria-label="Machine label" placeholder="Machine label, e.g. macbook" maxlength="64" autocomplete="off" required autofocus><button type="submit">Create command</button></form><div class="actions"><a class="button quiet" href="/admin">Cancel</a></div>`,
     ),
   );
@@ -283,9 +392,9 @@ consoleRoutes.get("/blobs/:blob/delete", async (c) => {
       ? ""
       : ` and revokes ${connectionCount(blob.connections)}`;
   return c.html(
-    page(
-      `Delete ${blob.name}`,
+    adminPage(
       hostOf(c.req.url),
+      `Delete ${blob.name}`,
       `<h1>Delete <span class="blob">${escaped}</span>?</h1><p>This permanently removes ${entries(blob.entries)} (${size(blob.bytes)})${revokes}. It cannot be undone.</p><form class="actions" method="post" action="/admin/blobs/${escaped}/delete"><input type="hidden" name="confirmation" value="${escaped}"><button class="danger" type="submit">Delete blob</button><a class="button quiet" href="/admin">Cancel</a></form>`,
     ),
   );
@@ -307,9 +416,9 @@ consoleRoutes.get("/connections/:id/revoke", async (c) => {
   );
   if (!connection) throw new LiteblobError("NOT_FOUND", "Connection not found");
   return c.html(
-    page(
-      `Revoke ${connection.label}`,
+    adminPage(
       hostOf(c.req.url),
+      `Revoke ${connection.label}`,
       `<h1>Revoke ${escapeHtml(connection.label)}?</h1><p>Agents using this connection lose access to <span class="blob">${escapeHtml(connection.blob)}</span> immediately. You can connect again later with a new command.</p><form class="actions" method="post" action="/admin/connections/${escapeHtml(connection.id)}/revoke"><button class="danger" type="submit">Revoke connection</button><a class="button quiet" href="/admin">Cancel</a></form>`,
     ),
   );

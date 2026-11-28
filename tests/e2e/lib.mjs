@@ -14,9 +14,9 @@ export function context({ url, adminSecret }) {
 
   async function request(
     path,
-    { method = "GET", token, headers = {}, body, json } = {},
+    { method = "GET", token, headers = {}, body, json, redirect } = {},
   ) {
-    const init = { method, headers: { ...headers } };
+    const init = { method, headers: { ...headers }, redirect };
     if (token) init.headers.Authorization = `Bearer ${token}`;
     if (json !== undefined) {
       init.headers["Content-Type"] = "application/json";

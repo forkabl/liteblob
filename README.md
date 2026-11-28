@@ -27,7 +27,7 @@ npm run deploy
 
 ## Connect a machine to a blob
 
-1. Open `https://<your-worker>/admin` and sign in with any user name and your `ADMIN_SECRET`.
+1. Open `https://<your-worker>/admin` and enter your `ADMIN_SECRET` on the sign-in page. No username is needed. You stay signed in for up to 12 hours; use **Sign out** to end the session in your browser.
 2. Create a blob, then click **Connect** on it and name the machine.
 3. Run the command it shows on that machine:
 
@@ -67,7 +67,7 @@ The admin API under `/v1/admin` creates and deletes blobs and connections, with 
 ## Security
 
 - **Connection tokens** carry 32 random bytes and are stored only as SHA-256 hashes. Each works for one blob; any other blob returns `404`, exactly like one that does not exist. Missing, unknown, and revoked tokens all get the same `401`. Revoke a token in the console; deleting a blob revokes all its connections.
-- **The admin secret** is compared in constant time and is not accepted as a connection token, nor the other way around. The console uses HTTP Basic auth, and state-changing requests must come from the Worker's own origin. Liteblob does not rate-limit sign-in attempts, so use a long random secret. You can also put `/admin` behind Cloudflare Access.
+- **The admin secret** is compared in constant time and is not accepted as a connection token, nor the other way around. The console uses an HttpOnly, SameSite session cookie, with Secure and a host-only prefix on HTTPS. It contains a signed timestamp and random nonce, never the password. Sessions expire after 12 hours; rotating `ADMIN_SECRET` invalidates all sessions. Signing out clears this browser's cookie; a copied cookie remains valid until expiry or secret rotation. Form submissions, including sign-in and sign-out, require the same origin. Liteblob does not rate-limit sign-in attempts, so use a long random secret. You can also put `/admin` behind Cloudflare Access.
 - **Single owner.** Anyone with a blob's token can read and change all of it. There are no users, roles, or per-entry permissions yet.
 
 ## Develop
