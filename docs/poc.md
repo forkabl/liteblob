@@ -1,7 +1,6 @@
 # Liteblob POC
 
 **Status:** Agreed 2026-11-11. This is the build spec.
-**Background:** [thoughts.md](thoughts.md) is the long-term vision. It is not the POC scope.
 
 ## Goal
 
@@ -129,13 +128,13 @@ One server-rendered HTML page, no framework, no build step, no client-side JavaS
 
 ## Deploy
 
-- The Worker lives at the repository root so the "Deploy to Cloudflare" button can deploy it. The button needs a **public** repository; until then, deploy with `npm run deploy`.
+- The Worker lives at the repository root so the "Deploy to Cloudflare" button can deploy it. The button needs a public repository; `npm run deploy` works from any checkout.
 - `.dev.vars.example` declares `ADMIN_SECRET`, so the deploy flow prompts for it. `package.json` describes it under `cloudflare.bindings`.
 - Durable Object migrations are declared in `wrangler.jsonc`.
 
 ## Stack
 
-TypeScript 7, Wrangler, Hono for routing, Zod 4 for input validation, Biome for format and lint. Node comes from the workspace-root mise config. No unit tests unless a check cannot be expressed end to end.
+TypeScript 7, Wrangler, Hono for routing, Zod 4 for input validation, Biome for format and lint. Requires Node.js 24. No unit tests unless a check cannot be expressed end to end.
 
 ## E2E acceptance gates
 
