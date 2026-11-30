@@ -97,7 +97,7 @@ The connection response includes `install_command`, which contains a secret. Kee
 ### Other routes
 
 ```text
-GET    /admin           admin console (HTTP Basic auth, password = ADMIN_SECRET)
+GET    /admin           admin console (sign in with ADMIN_SECRET; 12-hour session cookie)
 GET    /install.sh      install script (public, contains no secrets)
 POST   /mcp             MCP endpoint for the token's blob
 GET    /healthz         liveness

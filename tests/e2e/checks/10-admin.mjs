@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHmac, randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -7,6 +8,42 @@ import { assert, unique } from "../lib.mjs";
 
 const basicAuth = (ctx) =>
   `Basic ${Buffer.from(`owner:${ctx.adminSecret}`).toString("base64")}`;
+const cookieName = (url) =>
+  new URL(url).protocol === "https:"
+    ? "__Host-liteblob_admin"
+    : "liteblob_admin";
+const loginForm = (ctx, values, headers = {}, url = ctx.url) =>
+  fetch(`${url}/admin/login`, {
+    method: "POST",
+    redirect: "manual",
+    headers: { Origin: url, ...headers },
+    body: new URLSearchParams(values),
+  });
+async function login(ctx, next = "/admin") {
+  const response = await loginForm(ctx, { password: ctx.adminSecret, next });
+  assert.equal(response.status, 303);
+  return response;
+}
+const sessionCookie = (response) =>
+  response.headers.get("set-cookie").split(";", 1)[0];
+// One signed-in session shared by the console checks, like a person's browser.
+const sessions = new WeakMap();
+async function adminCookie(ctx) {
+  if (!sessions.has(ctx)) sessions.set(ctx, sessionCookie(await login(ctx)));
+  return sessions.get(ctx);
+}
+// Sign test credentials independently so expiry is exercised even when a client
+// ignores cookie Max-Age. No test clock or auth bypass exists in the Worker.
+function signedCookie(ctx, issued, secret = ctx.adminSecret, origin = ctx.url) {
+  const value = `${issued}:${randomUUID()}`;
+  const signature = createHmac(
+    "sha256",
+    `liteblob.admin.session.v1\0${origin}\0${secret}`,
+  )
+    .update(value)
+    .digest("base64");
+  return `${cookieName(ctx.url)}=${encodeURIComponent(`${value}.${signature}`)}`;
+}
 async function consoleRequest(
   ctx,
   path = "/admin",
@@ -16,7 +53,7 @@ async function consoleRequest(
     method,
     redirect: "manual",
     headers: {
-      Authorization: basicAuth(ctx),
+      Cookie: await adminCookie(ctx),
       ...(method === "POST" && origin !== null ? { Origin: origin } : {}),
       ...headers,
     },
@@ -359,32 +396,191 @@ export const checks = [
     },
   },
   {
-    name: "console: require Basic auth and set security headers",
+    name: "console: sign-in page replaces Basic auth and sets security headers",
     async run(ctx) {
       for (const headers of [
         {},
-        { Authorization: "Basic YmFkOmJhZA==" },
+        { Authorization: basicAuth(ctx) },
         { Authorization: `Bearer ${ctx.adminSecret}` },
       ]) {
-        const response = await ctx.request("/admin", { headers });
-        assert.equal(response.status, 401);
-        assert.equal(
-          response.headers.get("www-authenticate"),
-          'Basic realm="Liteblob admin", charset="UTF-8"',
-        );
-        assert.equal(response.headers.get("cache-control"), "no-store");
-        assert.equal(response.headers.get("referrer-policy"), "same-origin");
-        assert.equal(
-          response.headers.get("content-security-policy"),
-          "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
-        );
+        const response = await ctx.request("/admin", {
+          headers,
+          redirect: "manual",
+        });
+        assert.equal(response.status, 303);
+        assert.equal(response.headers.get("location"), "/admin/login");
+        assert.equal(response.headers.get("www-authenticate"), null);
       }
-      const response = await consoleRequest(ctx);
+      const response = await ctx.request("/admin/login");
       assert.equal(response.status, 200);
-      const html = await response.text();
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.equal(response.headers.get("referrer-policy"), "same-origin");
+      assert.equal(
+        response.headers.get("content-security-policy"),
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+      );
+      const loginHtml = await response.text();
+      assert.ok(loginHtml.includes('autocomplete="current-password"'));
+      assert.ok(!loginHtml.includes('name="username"'));
+      assert.ok(!loginHtml.includes('action="/admin/logout"'));
+      const signedIn = await consoleRequest(ctx);
+      assert.equal(signedIn.status, 200);
+      const html = await signedIn.text();
       assert.ok(html.includes('aria-labelledby="blobs"'));
       assert.ok(html.includes('aria-labelledby="connections"'));
+      assert.ok(html.includes('action="/admin/logout"'));
       assert.ok(!html.includes("<script"));
+    },
+  },
+  {
+    name: "console: login, cookie boundaries, and logout",
+    async run(ctx) {
+      for (const password of ["", "incorrect-password<&>"]) {
+        const failed = await loginForm(ctx, { password });
+        assert.equal(failed.status, 401);
+        assert.equal(failed.headers.get("set-cookie"), null);
+        assert.equal(failed.headers.get("www-authenticate"), null);
+        const text = await failed.text();
+        assert.match(text, /role="alert"/);
+        assert.ok(!text.includes("incorrect-password"));
+      }
+      const oversized = await loginForm(ctx, { password: "a".repeat(9000) });
+      assert.equal(oversized.status, 413);
+      const duplicate = new URLSearchParams({ password: ctx.adminSecret });
+      duplicate.append("password", "other");
+      assert.equal((await loginForm(ctx, duplicate)).status, 400);
+      // The next field is optional, for password managers and scripts.
+      const bare = await loginForm(ctx, { password: ctx.adminSecret });
+      assert.equal(bare.status, 303);
+      assert.equal(bare.headers.get("location"), "/admin");
+
+      const response = await login(ctx);
+      const header = response.headers.get("set-cookie");
+      assert.match(header, /HttpOnly/);
+      assert.match(header, /SameSite=Lax/);
+      assert.match(header, /Max-Age=43200/);
+      assert.match(header, /Path=\//);
+      if (ctx.url.startsWith("https:")) assert.match(header, /Secure/);
+      assert.ok(!decodeURIComponent(header).includes(ctx.adminSecret));
+      const Cookie = sessionCookie(response);
+      const request = (path, init = {}) =>
+        ctx.request(path, { ...init, redirect: "manual" });
+      assert.equal(
+        (await request("/admin", { headers: { Cookie } })).status,
+        200,
+      );
+      assert.equal(
+        (await request("/admin/login", { headers: { Cookie } })).status,
+        303,
+      );
+      // The session is for the console only, never the admin API.
+      await ctx.expectProblem(
+        await ctx.request("/v1/admin/blobs", { headers: { Cookie } }),
+        401,
+        "UNAUTHORIZED",
+      );
+      // A GET never signs out (including link prefetches).
+      assert.equal(
+        (await request("/admin/logout", { headers: { Cookie } })).headers.get(
+          "set-cookie",
+        ),
+        null,
+      );
+      const logout = await fetch(`${ctx.url}/admin/logout`, {
+        method: "POST",
+        redirect: "manual",
+        headers: { Origin: ctx.url, Cookie },
+      });
+      assert.equal(logout.status, 303);
+      assert.equal(logout.headers.get("location"), "/admin/login");
+      assert.match(logout.headers.get("set-cookie"), /Max-Age=0/);
+      assert.match(logout.headers.get("set-cookie"), /HttpOnly/);
+    },
+  },
+  {
+    name: "console: reject forged, expired, future, and wrong-origin sessions",
+    async run(ctx) {
+      const now = Math.floor(Date.now() / 1000);
+      const status = async (Cookie) =>
+        (
+          await ctx.request("/admin", {
+            headers: { Cookie },
+            redirect: "manual",
+          })
+        ).status;
+      assert.equal(await status(signedCookie(ctx, now)), 200);
+      const name = cookieName(ctx.url);
+      for (const Cookie of [
+        `${name}=not-a-session`,
+        `${name}=%E0%A4%A`,
+        signedCookie(ctx, now - 43201),
+        signedCookie(ctx, now + 3600),
+        signedCookie(ctx, now, "previous-admin-password"),
+        signedCookie(ctx, now, ctx.adminSecret, "https://another.example"),
+      ])
+        assert.equal(await status(Cookie), 303, Cookie);
+    },
+  },
+  {
+    name: "console: same-origin sign-in forms and safe post-login redirects",
+    async run(ctx) {
+      const Cookie = await adminCookie(ctx);
+      for (const path of ["/admin/login", "/admin/logout"]) {
+        for (const headers of [
+          { "Sec-Fetch-Site": "cross-site" },
+          { "Sec-Fetch-Site": "same-site" },
+          { Origin: "https://attacker.example" },
+          { Origin: "null" },
+        ]) {
+          const blocked = await fetch(`${ctx.url}${path}`, {
+            method: "POST",
+            redirect: "manual",
+            headers: { Origin: ctx.url, Cookie, ...headers },
+            body: new URLSearchParams({ password: ctx.adminSecret }),
+          });
+          assert.equal(blocked.status, 403, path);
+          assert.equal(blocked.headers.get("set-cookie"), null);
+          assert.ok(!(await blocked.text()).includes('action="/admin/logout"'));
+        }
+      }
+      // Signed-out posts go to the sign-in page, never into the console.
+      const signedOut = await fetch(`${ctx.url}/admin/blobs`, {
+        method: "POST",
+        redirect: "manual",
+        headers: { Origin: ctx.url },
+        body: new URLSearchParams({ name: unique("signed-out") }),
+      });
+      assert.equal(signedOut.status, 303);
+      assert.equal(signedOut.headers.get("location"), "/admin/login");
+      const deepPath = "/admin/blobs/example/connect";
+      const redirected = await ctx.request(deepPath, { redirect: "manual" });
+      assert.equal(
+        redirected.headers.get("location"),
+        `/admin/login?next=${encodeURIComponent(deepPath)}`,
+      );
+      const page = await (
+        await ctx.request(`/admin/login?next=${encodeURIComponent(deepPath)}`)
+      ).text();
+      assert.ok(page.includes(`name="next" value="${deepPath}"`));
+      assert.equal(
+        (await login(ctx, deepPath)).headers.get("location"),
+        deepPath,
+      );
+      for (const next of [
+        "https://attacker.example/admin",
+        "//attacker.example/admin",
+        "/\\attacker.example/admin",
+        "/admin/../install.sh",
+        "/admin/login",
+        "/admin/logout",
+        "javascript:alert(1)",
+      ]) {
+        assert.equal(
+          (await login(ctx, next)).headers.get("location"),
+          "/admin",
+          next,
+        );
+      }
     },
   },
   {
@@ -625,7 +821,7 @@ export const checks = [
   },
 ];
 checks.push({
-  name: "console: accept a UTF-8 admin password on a fresh Worker",
+  name: "console: sign in with a UTF-8 admin password on a fresh Worker",
   async run() {
     const dir = await mkdtemp(join(tmpdir(), "liteblob-unicode-auth-"));
     const secret = `${crypto.randomUUID()}-café-東京`;
@@ -686,23 +882,18 @@ checks.push({
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
       assert.ok(ready, "isolated Unicode-password Worker starts");
-      const Authorization = `Basic ${Buffer.from(`any-user:${secret}`, "utf8").toString("base64")}`;
-      const response = await fetch(`${origin}/admin`, {
-        headers: { Authorization },
-      });
-      assert.equal(
-        response.status,
-        200,
-        "Unicode Basic password authenticates",
+      const signedIn = await loginForm(
+        { adminSecret: secret },
+        { password: secret },
+        {},
+        origin,
       );
+      assert.equal(signedIn.status, 303, "Unicode password signs in");
+      const Cookie = sessionCookie(signedIn);
       assert.equal(
-        (
-          await fetch(`${origin}/v1/admin/blobs`, {
-            headers: { Authorization },
-          })
-        ).status,
-        401,
-        "Basic remains console-only",
+        (await fetch(`${origin}/admin`, { headers: { Cookie } })).status,
+        200,
+        "the session opens the console",
       );
     } finally {
       if (worker.exitCode === null && worker.signalCode === null)

@@ -1,4 +1,5 @@
 import type { Context } from "hono";
+import { deleteCookie, getSignedCookie, setSignedCookie } from "hono/cookie";
 import { LiteblobError, parseToken } from "./contracts";
 import { AdminSession, ConnectionSession } from "./service";
 
@@ -12,26 +13,6 @@ export function bearer(request: Request): string | null {
   return match?.[1] ?? null;
 }
 
-/** The password from HTTP Basic auth, or null. The user name is ignored. */
-function basicPassword(request: Request): string | null {
-  const match = /^Basic\s+([A-Za-z0-9+/=]+)\s*$/i.exec(
-    request.headers.get("Authorization") ?? "",
-  );
-  if (!match?.[1]) return null;
-  try {
-    // atob yields one code unit per byte; the credentials are UTF-8 (RFC 7617 charset).
-    const bytes = Uint8Array.from(atob(match[1]), (unit) => unit.charCodeAt(0));
-    const decoded = new TextDecoder("utf-8", {
-      fatal: true,
-      ignoreBOM: false,
-    }).decode(bytes);
-    const colon = decoded.indexOf(":");
-    return colon === -1 ? null : decoded.slice(colon + 1);
-  } catch {
-    return null;
-  }
-}
-
 async function sameSecret(given: string, expected: string): Promise<boolean> {
   const [a, b] = await Promise.all([
     crypto.subtle.digest("SHA-256", encoder.encode(given)),
@@ -40,7 +21,10 @@ async function sameSecret(given: string, expected: string): Promise<boolean> {
   return crypto.subtle.timingSafeEqual(a, b);
 }
 
-async function isAdminSecret(given: string | null, env: Env): Promise<boolean> {
+export async function isAdminSecret(
+  given: string | null,
+  env: Env,
+): Promise<boolean> {
   return (
     given !== null &&
     env.ADMIN_SECRET.length > 0 &&
@@ -48,13 +32,58 @@ async function isAdminSecret(given: string | null, env: Env): Promise<boolean> {
   );
 }
 
-/**
- * True when the request carries the admin secret as a Basic password. Only the
- * console accepts Basic auth: browsers replay it automatically, so the console
- * pairs it with an Origin check.
- */
-export async function isAdmin(request: Request, env: Env): Promise<boolean> {
-  return isAdminSecret(basicPassword(request), env);
+const SESSION_SECONDS = 12 * 60 * 60;
+type AdminContext = Context<{ Bindings: Env }>;
+
+export function isLoopbackHttp(url: URL): boolean {
+  return (
+    url.protocol === "http:" &&
+    ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
+  );
+}
+
+function sessionConfig(c: AdminContext) {
+  const url = new URL(c.req.url);
+  // Only loopback development may use HTTP. Deployed sessions are host-only,
+  // HTTPS-only cookies that other subdomains cannot overwrite.
+  const local = isLoopbackHttp(url);
+  return {
+    name: local ? "liteblob_admin" : "__Host-liteblob_admin",
+    secret: `liteblob.admin.session.v1\0${url.origin}\0${c.env.ADMIN_SECRET}`,
+    options: {
+      path: "/",
+      httpOnly: true,
+      secure: !local,
+      sameSite: "Lax" as const,
+    },
+  };
+}
+
+/** The signed cookie contains a timestamp and nonce, never the admin password. */
+export async function startAdminSession(c: AdminContext): Promise<void> {
+  const { name, secret, options } = sessionConfig(c);
+  const value = `${Math.floor(Date.now() / 1000)}:${crypto.randomUUID()}`;
+  await setSignedCookie(c, name, value, secret, {
+    ...options,
+    maxAge: SESSION_SECONDS,
+  });
+}
+
+/** Enforce expiry on the server too; rotating ADMIN_SECRET invalidates all sessions. */
+export async function hasAdminSession(c: AdminContext): Promise<boolean> {
+  if (!c.env.ADMIN_SECRET) return false;
+  const { name, secret } = sessionConfig(c);
+  const value = await getSignedCookie(c, secret, name);
+  if (typeof value !== "string" || !/^\d+:([a-f0-9-]{36})$/.test(value))
+    return false;
+  const issued = Number(value.split(":", 1)[0]);
+  const age = Math.floor(Date.now() / 1000) - issued;
+  return Number.isSafeInteger(issued) && age >= 0 && age < SESSION_SECONDS;
+}
+
+export function endAdminSession(c: AdminContext): void {
+  const { name, options } = sessionConfig(c);
+  deleteCookie(c, name, options);
 }
 
 /**
